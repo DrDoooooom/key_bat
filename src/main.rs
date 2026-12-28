@@ -59,7 +59,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use hid::to_wide_null;
-use history::{clear_history, history_buttons, history_csv_path, render_history_window, HistoryAction};
+use history::{
+    clear_history, history_buttons, history_csv_path, refresh_backup_state, render_history_window,
+    restore_history_backup, HistoryAction,
+};
 use keychron::Worker;
 use model::Snapshot;
 use render::{render_taskbar_strip, SlotHitbox};
@@ -746,6 +749,7 @@ fn hover_to_code(h: Option<HistoryAction>) -> u32 {
         Some(HistoryAction::Range7d) => 2,
         Some(HistoryAction::OpenCsv) => 3,
         Some(HistoryAction::ClearHistory) => 4,
+        Some(HistoryAction::UndoClear) => 5,
     }
 }
 
@@ -755,6 +759,7 @@ fn code_to_hover(code: u32) -> Option<HistoryAction> {
         2 => Some(HistoryAction::Range7d),
         3 => Some(HistoryAction::OpenCsv),
         4 => Some(HistoryAction::ClearHistory),
+        5 => Some(HistoryAction::UndoClear),
         _ => None,
     }
 }
@@ -836,6 +841,11 @@ unsafe extern "system" fn history_wnd_proc(
                         history_cache_clear();
                         InvalidateRect(hwnd, null(), 0);
                     }
+                    HistoryAction::UndoClear => {
+                        restore_history_backup();
+                        history_cache_clear();
+                        InvalidateRect(hwnd, null(), 0);
+                    }
                 }
             }
             0
@@ -910,6 +920,7 @@ unsafe extern "system" fn history_wnd_proc(
 }
 
 fn show_history_window() {
+    refresh_backup_state();
     let existing = HISTORY_HWND.load(Ordering::SeqCst) as HWND;
     if !existing.is_null() {
         unsafe {
@@ -1389,6 +1400,8 @@ fn main() {
         }
         return;
     }
+
+    let _ = history::refresh_backup_state();
 
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 

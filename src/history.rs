@@ -1,8 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+extern "system" {
+    fn GetTickCount64() -> u64;
+}
+
+static HAS_BACKUP: AtomicBool = AtomicBool::new(false);
+const BACKUP_BOOT_PREFIX: &str = "# boot_epoch=";
+const CSV_HEADER: &str = "unix_ts,device,transport,pct,charging,mv,profile";
 
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
@@ -34,6 +43,73 @@ struct LastSample {
 pub fn history_csv_path() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
     Some(PathBuf::from(base).join("KeyBatMonitor").join("history.csv"))
+}
+
+pub fn history_backup_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join("KeyBatMonitor").join("history.backup.csv"))
+}
+
+fn current_boot_epoch() -> u64 {
+    let uptime_secs = unsafe { GetTickCount64() / 1000 };
+    now_unix().saturating_sub(uptime_secs)
+}
+
+fn is_same_boot_session(saved_boot: u64, current_boot: u64) -> bool {
+    saved_boot.abs_diff(current_boot) <= 10
+}
+
+fn parse_backup_boot_epoch(text: &str) -> Option<u64> {
+    let first = text.lines().next()?.trim();
+    first.strip_prefix(BACKUP_BOOT_PREFIX)?.trim().parse::<u64>().ok()
+}
+
+fn merge_csv_backup(backup_text: &str, current_text: &str) -> String {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut rows: Vec<String> = Vec::new();
+    for src in [backup_text, current_text] {
+        for raw in src.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with("unix_ts") || line.starts_with('#') {
+                continue;
+            }
+            if seen.insert(line.to_string()) {
+                rows.push(line.to_string());
+            }
+        }
+    }
+    let mut out = String::from(CSV_HEADER);
+    out.push('\n');
+    for r in rows {
+        out.push_str(&r);
+        out.push('\n');
+    }
+    out
+}
+
+/// Checks for a disk backup from the current boot session; deletes stale backups from prior boots.
+pub fn refresh_backup_state() -> bool {
+    let Some(bak) = history_backup_path() else {
+        HAS_BACKUP.store(false, Ordering::Relaxed);
+        return false;
+    };
+    let Ok(text) = fs::read_to_string(&bak) else {
+        HAS_BACKUP.store(false, Ordering::Relaxed);
+        return false;
+    };
+    let cur_boot = current_boot_epoch();
+    let valid = parse_backup_boot_epoch(&text)
+        .map(|saved| is_same_boot_session(saved, cur_boot))
+        .unwrap_or(false);
+    if !valid {
+        let _ = fs::remove_file(&bak);
+    }
+    HAS_BACKUP.store(valid, Ordering::Relaxed);
+    valid
+}
+
+pub fn has_history_backup() -> bool {
+    HAS_BACKUP.load(Ordering::Relaxed)
 }
 
 fn now_unix() -> u64 {
@@ -301,9 +377,53 @@ pub fn load_history(range_secs: u64) -> Vec<HistoryEntry> {
 }
 
 pub fn clear_history() {
-    if let Some(path) = history_csv_path() {
-        let _ = fs::remove_file(path);
+    let Some(path) = history_csv_path() else {
+        return;
+    };
+    if let (Some(bak), Ok(existing)) = (history_backup_path(), fs::read_to_string(&path)) {
+        if existing.lines().any(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with("unix_ts") && !t.starts_with('#')
+        }) {
+            if let Some(parent) = bak.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let payload = format!("{BACKUP_BOOT_PREFIX}{}\n{existing}", current_boot_epoch());
+            if fs::write(&bak, payload).is_ok() {
+                HAS_BACKUP.store(true, Ordering::Relaxed);
+            }
+        }
     }
+    let _ = fs::remove_file(path);
+}
+
+pub fn restore_history_backup() -> bool {
+    let (Some(path), Some(bak)) = (history_csv_path(), history_backup_path()) else {
+        return false;
+    };
+    let Ok(bak_text) = fs::read_to_string(&bak) else {
+        HAS_BACKUP.store(false, Ordering::Relaxed);
+        return false;
+    };
+    if !parse_backup_boot_epoch(&bak_text)
+        .map(|saved| is_same_boot_session(saved, current_boot_epoch()))
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_file(&bak);
+        HAS_BACKUP.store(false, Ordering::Relaxed);
+        return false;
+    }
+    let cur_text = fs::read_to_string(&path).unwrap_or_default();
+    let merged = merge_csv_backup(&bak_text, &cur_text);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::write(&path, merged).is_ok() {
+        let _ = fs::remove_file(&bak);
+        HAS_BACKUP.store(false, Ordering::Relaxed);
+        return true;
+    }
+    false
 }
 
 fn c_rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
@@ -460,6 +580,7 @@ pub enum HistoryAction {
     Range7d,
     OpenCsv,
     ClearHistory,
+    UndoClear,
 }
 
 #[derive(Clone, Debug)]
@@ -475,11 +596,17 @@ pub struct HistoryButton {
 pub fn history_buttons(width: u32, height: u32) -> Vec<HistoryButton> {
     let by = height as f32 - 42.0;
     let bh = 28.0;
+    let w = width as f32;
+    let clear_or_undo = if has_history_backup() {
+        HistoryButton { action: HistoryAction::UndoClear, label: "Undo Clear", x: w - 210.0, y: by, w: 94.0, h: bh }
+    } else {
+        HistoryButton { action: HistoryAction::ClearHistory, label: "Clear Log", x: w - 210.0, y: by, w: 94.0, h: bh }
+    };
     vec![
         HistoryButton { action: HistoryAction::Range24h, label: "24 Hours", x: 20.0, y: by, w: 86.0, h: bh },
         HistoryButton { action: HistoryAction::Range7d, label: "7 Days", x: 114.0, y: by, w: 76.0, h: bh },
-        HistoryButton { action: HistoryAction::OpenCsv, label: "Open CSV", x: width as f32 - 210.0, y: by, w: 88.0, h: bh },
-        HistoryButton { action: HistoryAction::ClearHistory, label: "Clear", x: width as f32 - 112.0, y: by, w: 92.0, h: bh },
+        clear_or_undo,
+        HistoryButton { action: HistoryAction::OpenCsv, label: "Open CSV", x: w - 108.0, y: by, w: 88.0, h: bh },
     ]
 }
 
@@ -965,6 +1092,7 @@ pub fn render_history_with_hover(
             || (b.action == HistoryAction::Range7d && range_secs > 86_400);
         let is_hover = hovered == Some(b.action);
         let is_danger = b.action == HistoryAction::ClearHistory;
+        let is_undo = b.action == HistoryAction::UndoClear;
 
         let (fill, stroke, txt_col) = if is_active {
             let f = if is_hover {
@@ -973,8 +1101,22 @@ pub fn render_history_with_hover(
                 c_rgba(0x3B, 0x82, 0xF6, 255)
             };
             (f, c_rgba(0x60, 0xA5, 0xFA, 255), (0xFF, 0xFF, 0xFF))
-        } else if is_danger && is_hover {
-            (c_rgba(0x4B, 0x1D, 0x24, 255), c_rgba(0xF5, 0x42, 0x42, 220), (0xFF, 0x8A, 0x8A))
+        } else if is_undo {
+            if is_hover {
+                (c_rgba(0x16, 0x4E, 0x3A, 255), c_rgba(0x3D, 0xE6, 0x9A, 240), (0x86, 0xEF, 0xAC))
+            } else if dark {
+                (c_rgba(0x13, 0x33, 0x28, 255), c_rgba(0x3D, 0xE6, 0x9A, 175), (0x6E, 0xE7, 0xB7))
+            } else {
+                (c_rgba(0xE8, 0xFA, 0xF1, 255), c_rgba(0x16, 0xA3, 0x4A, 180), (0x15, 0x80, 0x3D))
+            }
+        } else if is_danger {
+            if is_hover {
+                (c_rgba(0x4B, 0x1D, 0x24, 255), c_rgba(0xF5, 0x42, 0x42, 230), (0xFF, 0x8A, 0x8A))
+            } else if dark {
+                (c_rgba(0x2B, 0x1D, 0x22, 255), c_rgba(0xB8, 0x44, 0x4A, 165), (0xE5, 0x8A, 0x8E))
+            } else {
+                (c_rgba(0xFE, 0xF2, 0xF2, 255), c_rgba(0xDC, 0x62, 0x62, 180), (0xB9, 0x1C, 0x1C))
+            }
         } else if is_hover {
             if dark {
                 (c_rgba(0x2D, 0x35, 0x45, 255), c_rgba(0x52, 0x5E, 0x76, 255), (0xF5, 0xF7, 0xFA))
@@ -1095,5 +1237,23 @@ mod tests {
         assert_eq!(hit_history_sample(720, 480, 86_400, &entries, 86_400, 640.0, 120.0), Some((0, 1)));
         // Outside plot area -> None
         assert_eq!(hit_history_sample(720, 480, 86_400, &entries, 86_400, 10.0, 10.0), None);
+    }
+
+    #[test]
+    fn backup_boot_check_and_merge() {
+        assert!(is_same_boot_session(1_700_000_000, 1_700_000_005));
+        assert!(!is_same_boot_session(1_700_000_000, 1_700_000_120));
+        assert_eq!(parse_backup_boot_epoch("# boot_epoch=1700000000\nunix_ts,..."), Some(1_700_000_000));
+        assert_eq!(parse_backup_boot_epoch("unix_ts,..."), None);
+
+        let bak = "# boot_epoch=100\nunix_ts,device,transport,pct,charging,mv,profile\n10,K8 Max,2.4 GHz,90,0,4020,\n20,G6 HE,2.4 GHz,93,0,,DDM\n";
+        let cur = "unix_ts,device,transport,pct,charging,mv,profile\n20,G6 HE,2.4 GHz,93,0,,DDM\n30,K8 Max,2.4 GHz,88,0,4010,\n";
+        let merged = merge_csv_backup(bak, cur);
+        let lines: Vec<&str> = merged.lines().collect();
+        assert_eq!(lines.len(), 4); // header + 3 unique rows
+        assert_eq!(lines[0], CSV_HEADER);
+        assert_eq!(lines[1], "10,K8 Max,2.4 GHz,90,0,4020,");
+        assert_eq!(lines[2], "20,G6 HE,2.4 GHz,93,0,,DDM");
+        assert_eq!(lines[3], "30,K8 Max,2.4 GHz,88,0,4010,");
     }
 }

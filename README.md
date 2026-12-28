@@ -35,7 +35,8 @@
   - Right-click or left-click menu (opens above the taskbar, updates open profile row live via `ModifyMenuW`): status summary, **Refresh Now**, **Battery History…**, **Open Keychron Launcher**, **Show Taskbar Widget**, **Start with Windows** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, zero UAC), **Exit**
 - **Battery History**
   - Append-only CSV at `%LOCALAPPDATA%\KeyBatMonitor\history.csv` (10-minute batched flush, `±1%` / 5-min deadband, 3-sample median smoothing for K8 Max RGB-load sag, auto-pruned at `> 64 KB` to last 30 days / 2000 rows)
-  - On-demand native chart window (`24 Hours` / `7 Days`, **Open CSV**, **Clear**, `Esc` to close; no background window or rendering while closed)
+  - On-demand native chart window (`24 Hours` / `7 Days`, red-tinted **`Clear Log` → `Undo Clear`**, **`Open CSV`** on far right, `Esc` to close; no background window or rendering while closed)
+  - Clearing saves a temporary disk backup (`history.backup.csv`) tagged with the current Windows boot session — **`Undo Clear`** restores and merges any new rows until reboot/restart, then auto-deletes it (0 extra RAM)
   - **Per-profile colored curve segments** on G6 HE, **`2.4G` / `BT` / `USB` span pills**, **per-transport drain rates** (`%/h` and estimated hours left), and **hover crosshair tooltip** (exact `%` / `CHG` / `FULL`, transport, `mV`, profile, and relative age)
 
 <p align="center">

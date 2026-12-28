@@ -1,0 +1,50 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $exe = "target/release/key_bat.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  key_bat.exe" | Set-Content -Path "target/release/key_bat.exe.sha256" -Encoding Ascii
+          $size = (Get-Item $exe).Length
+          Write-Host "Built key_bat.exe ($size B) SHA-256: $hash"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: key_bat-windows-x64
+          path: |
+            target/release/key_bat.exe
+            target/release/key_bat.exe.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/release/key_bat.exe
+            target/release/key_bat.exe.sha256
+          generate_release_notes: true
