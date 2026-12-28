@@ -416,6 +416,7 @@ fn worker_loop<F>(
             };
 
             let mut hid_online = false;
+            let mut mouse_explicitly_offline = false;
             if let Some(ref g6) = active_g6 {
                 let mut linked = true;
                 if g6.pid == G6_HE_DONGLE_PID {
@@ -430,6 +431,9 @@ fn worker_loop<F>(
                                         last_profile = Some(p);
                                     } else if let Some(l) = parse_b6_03_link(&r) {
                                         linked = l;
+                                        if !l {
+                                            mouse_explicitly_offline = true;
+                                        }
                                         break;
                                     }
                                 }
@@ -492,11 +496,20 @@ fn worker_loop<F>(
                 };
                 last_mouse_seen = Some(Instant::now());
                 last_mouse_state = Some(mouse.clone());
-            } else if let (Some(seen), Some(prev)) = (last_mouse_seen, last_mouse_state.as_ref()) {
-                // Keep last-known online state briefly during 2.4 GHz <-> BT handoff to prevent grey-out flicker.
-                if seen.elapsed() < grace {
-                    mouse = prev.clone();
+            } else if !mouse_explicitly_offline {
+                // Keep last-known online state briefly ONLY on transient timeout during 2.4 GHz <-> BT handoff.
+                // When the dongle explicitly reports link=0 (and BT isn't connected), drop it immediately.
+                if let (Some(seen), Some(prev)) = (last_mouse_seen, last_mouse_state.as_ref()) {
+                    if seen.elapsed() < grace {
+                        mouse = prev.clone();
+                    } else {
+                        last_mouse_seen = None;
+                        last_mouse_state = None;
+                    }
                 }
+            } else {
+                last_mouse_seen = None;
+                last_mouse_state = None;
             }
 
             // Query K8 Max (USB > 2.4 GHz > Bluetooth).
@@ -526,6 +539,8 @@ fn worker_loop<F>(
                 if seen.elapsed() < grace {
                     prev.clone()
                 } else {
+                    last_kb_seen = None;
+                    last_kb_state = None;
                     KeyboardState {
                         connected: false,
                         transport: Transport::None,
