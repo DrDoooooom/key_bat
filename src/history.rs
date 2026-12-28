@@ -23,7 +23,8 @@ pub struct HistoryEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct LastKey {
+struct LastSample {
+    ts: u64,
     pct: u8,
     charging: u8,
     transport: &'static str,
@@ -42,9 +43,14 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+const MIN_SAMPLE_INTERVAL_SECS: u64 = 300; // 5 minutes for minor ±1% jitter
+const FLUSH_INTERVAL_SECS: u64 = 300;      // Batch disk flushes to at most every 5 minutes
+
 #[derive(Default)]
 pub struct HistoryLogger {
-    last_written: HashMap<String, LastKey>,
+    last_written: HashMap<String, LastSample>,
+    pending_rows: Vec<String>,
+    last_flush_ts: u64,
 }
 
 impl HistoryLogger {
@@ -53,7 +59,6 @@ impl HistoryLogger {
         if ts == 0 {
             return;
         }
-        let mut rows = Vec::new();
 
         if snap.keyboard.connected && !snap.keyboard.unpatched_hid {
             if let Some(pct) = snap.keyboard.battery {
@@ -63,13 +68,14 @@ impl HistoryLogger {
                     ChargingState::Full => 2,
                 };
                 let tr = snap.keyboard.transport.label();
-                if self.should_write("K8 Max", pct, ch, tr, "") {
+                if self.should_record(ts, "K8 Max", pct, ch, tr, "") {
                     let mv = snap
                         .keyboard
                         .voltage_mv
                         .map(|v| v.to_string())
                         .unwrap_or_default();
-                    rows.push(format!("{ts},K8 Max,{tr},{pct},{ch},{mv},"));
+                    self.pending_rows
+                        .push(format!("{ts},K8 Max,{tr},{pct},{ch},{mv},"));
                 }
             }
         }
@@ -82,14 +88,10 @@ impl HistoryLogger {
                     ChargingState::Full => 2,
                 };
                 let tr = snap.mouse.transport.label();
-                let prof = snap
-                    .mouse
-                    .profile
-                    .map(|p| p.name())
-                    .unwrap_or_default();
-                // Log on %, charging, transport, OR profile change so per-profile graph segments stay exact.
-                if self.should_write("G6 HE", pct, ch, tr, &prof) {
-                    rows.push(format!("{ts},G6 HE,{tr},{pct},{ch},,{prof}"));
+                let prof = snap.mouse.profile.map(|p| p.name()).unwrap_or_default();
+                if self.should_record(ts, "G6 HE", pct, ch, tr, &prof) {
+                    self.pending_rows
+                        .push(format!("{ts},G6 HE,{tr},{pct},{ch},,{prof}"));
                 }
             }
         }
@@ -97,16 +99,27 @@ impl HistoryLogger {
         for bt in &snap.bt_others {
             if let Some(pct) = bt.battery {
                 let dev_name = bt.name.replace(',', " ");
-                if self.should_write(&dev_name, pct, 0, Transport::Bluetooth.label(), "") {
-                    rows.push(format!("{ts},{dev_name},Bluetooth,{pct},0,,"));
+                if self.should_record(ts, &dev_name, pct, 0, Transport::Bluetooth.label(), "") {
+                    self.pending_rows
+                        .push(format!("{ts},{dev_name},Bluetooth,{pct},0,,"));
                 }
             }
         }
 
-        if rows.is_empty() {
+        // Write immediately on the very first sample; afterwards batch disk writes every 5 min!
+        if !self.pending_rows.is_empty()
+            && (self.last_flush_ts == 0 || ts.saturating_sub(self.last_flush_ts) >= FLUSH_INTERVAL_SECS)
+        {
+            self.flush();
+        }
+    }
+
+    pub fn flush(&mut self) {
+        if self.pending_rows.is_empty() {
             return;
         }
         let Some(path) = history_csv_path() else {
+            self.pending_rows.clear();
             return;
         };
         if let Some(parent) = path.parent() {
@@ -117,31 +130,60 @@ impl HistoryLogger {
             if need_header {
                 let _ = writeln!(file, "unix_ts,device,transport,pct,charging,mv,profile");
             }
-            for line in rows {
+            for line in self.pending_rows.drain(..) {
                 let _ = writeln!(file, "{line}");
             }
+            self.last_flush_ts = now_unix();
         }
     }
 
-    fn should_write(
+    fn should_record(
         &mut self,
+        ts: u64,
         device: &str,
         pct: u8,
         charging: u8,
         transport: &'static str,
         profile: &str,
     ) -> bool {
-        let key = LastKey {
-            pct,
-            charging,
-            transport,
-            profile: profile.to_string(),
+        let should = match self.last_written.get(device) {
+            None => true,
+            Some(prev) => {
+                let dt = ts.saturating_sub(prev.ts);
+                let dp = prev.pct.abs_diff(pct);
+                if prev.charging != charging {
+                    true
+                } else if prev.profile != profile && dt >= 15 {
+                    // Debounce rapid puck flips; still capture real profile sessions.
+                    true
+                } else if dp >= 2 && dt >= 60 {
+                    true
+                } else if prev.transport != transport && dt >= 60 {
+                    true
+                } else {
+                    dp >= 1 && dt >= MIN_SAMPLE_INTERVAL_SECS
+                }
+            }
         };
-        if self.last_written.get(device) == Some(&key) {
-            return false;
+        if should {
+            self.last_written.insert(
+                device.to_string(),
+                LastSample {
+                    ts,
+                    pct,
+                    charging,
+                    transport,
+                    profile: profile.to_string(),
+                },
+            );
         }
-        self.last_written.insert(device.to_string(), key);
-        true
+        should
+    }
+}
+
+impl Drop for HistoryLogger {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 

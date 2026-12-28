@@ -44,15 +44,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW, GetClassNameW, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
     IsWindowVisible, KillTimer, LoadIconW, ModifyMenuW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetParent,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    UpdateLayeredWindow, GWL_EXSTYLE, GWL_STYLE, HICON, HMENU, HWND_TOP, MF_BYCOMMAND, MF_CHECKED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA, WM_APP,
-    WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    RegisterClassExW, RegisterDeviceNotificationW, RegisterWindowMessageW, SendMessageW,
+    SetForegroundWindow, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, TranslateMessage, UnregisterDeviceNotification, UpdateLayeredWindow,
+    DEVICE_NOTIFY_ALL_INTERFACE_CLASSES, DEVICE_NOTIFY_WINDOW_HANDLE,
+    DEV_BROADCAST_DEVICEINTERFACE_W, GWL_EXSTYLE, GWL_STYLE, HICON, HMENU, HWND_TOP, MF_BYCOMMAND,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA,
+    WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
     WS_VISIBLE,
 };
 
@@ -69,9 +71,12 @@ const WM_DATA_UPDATED: u32 = WM_APP + 1;
 const TIMER_POLL_ID: usize = 1;
 const TIMER_DEBOUNCE_ID: usize = 2;
 const TIMER_LAYOUT_ID: usize = 3;
-const POLL_INTERVAL_MS: u32 = 45_000;
-const DEBOUNCE_MS: u32 = 400;
+const TIMER_FOLLOWUP_ID: usize = 4;
+const POLL_INTERVAL_MS: u32 = 60_000;
+const DEBOUNCE_MS: u32 = 350;
+const FOLLOWUP_MS: u32 = 1_600;
 const LAYOUT_CHECK_MS: u32 = 500;
+const DBT_DEVTYP_DEVICEINTERFACE: u32 = 0x0000_0005;
 
 const ICON_ID_BACKUP: u32 = 1;
 
@@ -118,6 +123,7 @@ struct ToolInfoW {
 struct AppState {
     snapshot: Arc<Mutex<Snapshot>>,
     worker: Worker,
+    msg_hwnd: usize,
     widget_hwnd: usize,
     tray_parent: usize,
     tooltip_hwnd: usize,
@@ -280,7 +286,7 @@ fn ensure_parented_to_taskbar(widget_hwnd: HWND, tray_hwnd: HWND, cur_parent: us
         SetWindowLongPtrW(widget_hwnd, GWL_STYLE, new_style);
 
         let ex = GetWindowLongPtrW(widget_hwnd, GWL_EXSTYLE);
-        let new_ex = (ex & !(WS_EX_TOPMOST as isize)) | (WS_EX_LAYERED as isize);
+        let new_ex = ex | (WS_EX_LAYERED as isize);
         SetWindowLongPtrW(widget_hwnd, GWL_EXSTYLE, new_ex);
 
         SetParent(widget_hwnd, tray_hwnd);
@@ -956,6 +962,44 @@ fn cleanup_tray(hwnd: HWND) {
     }
 }
 
+unsafe extern "system" fn widget_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            if let Some(app_lock) = APP.get() {
+                let (tt, w_hwnd, maybe_tip) = {
+                    let mut app = app_lock.lock().unwrap();
+                    let hit = app.slots.iter().position(|s| x >= s.x0 && x < s.x1);
+                    if hit != app.hovered_slot {
+                        app.hovered_slot = hit;
+                        let tip = hit.map(|i| app.slots[i].tooltip.clone());
+                        (app.tooltip_hwnd as HWND, app.widget_hwnd as HWND, tip)
+                    } else {
+                        (null_mut(), null_mut(), None)
+                    }
+                };
+                if let Some(tip) = maybe_tip {
+                    set_tooltip_text(tt, w_hwnd, &tip);
+                }
+            }
+            0
+        }
+        WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU => {
+            if let Some(app_lock) = APP.get() {
+                let msg_hwnd = app_lock.lock().unwrap().msg_hwnd as HWND;
+                show_context_menu(msg_hwnd);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -965,7 +1009,6 @@ unsafe extern "system" fn wnd_proc(
     let tc = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if tc != 0 && msg == tc {
         if let Some(app_lock) = APP.get() {
-            // Reset parent so Explorer restart cleanly re-parents into the new Shell_TrayWnd.
             app_lock.lock().unwrap().tray_parent = 0;
         }
         sync_backup_icon(hwnd, true);
@@ -994,7 +1037,13 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(app_lock) = APP.get() {
                     app_lock.lock().unwrap().worker.trigger_poll();
                 }
-                refresh_widget(true);
+                // Classic BT HFP publishes battery/connection ~1s after initial arrival.
+                SetTimer(hwnd, TIMER_FOLLOWUP_ID, FOLLOWUP_MS, None);
+            } else if wparam == TIMER_FOLLOWUP_ID {
+                KillTimer(hwnd, TIMER_FOLLOWUP_ID);
+                if let Some(app_lock) = APP.get() {
+                    app_lock.lock().unwrap().worker.trigger_poll();
+                }
             } else if wparam == TIMER_LAYOUT_ID {
                 refresh_widget(false);
             }
@@ -1006,30 +1055,6 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             refresh_widget(true);
-            0
-        }
-        WM_MOUSEMOVE => {
-            let x = (lparam & 0xFFFF) as i16 as i32;
-            if let Some(app_lock) = APP.get() {
-                let (tt, w_hwnd, maybe_tip) = {
-                    let mut app = app_lock.lock().unwrap();
-                    let hit = app.slots.iter().position(|s| x >= s.x0 && x < s.x1);
-                    if hit != app.hovered_slot {
-                        app.hovered_slot = hit;
-                        let tip = hit.map(|i| app.slots[i].tooltip.clone());
-                        (app.tooltip_hwnd as HWND, app.widget_hwnd as HWND, tip)
-                    } else {
-                        (null_mut(), null_mut(), None)
-                    }
-                };
-                if let Some(tip) = maybe_tip {
-                    set_tooltip_text(tt, w_hwnd, &tip);
-                }
-            }
-            0
-        }
-        WM_RBUTTONUP | WM_LBUTTONUP | WM_CONTEXTMENU => {
-            show_context_menu(hwnd);
             0
         }
         WM_TRAY_CALLBACK => {
@@ -1202,21 +1227,67 @@ fn main() {
     TASKBAR_CREATED_MSG.store(tc_msg, Ordering::Relaxed);
 
     let hinst = unsafe { GetModuleHandleW(null()) };
-    let class_name = to_wide_null("KeyBatTaskbarWidgetWnd");
-    let wc = WNDCLASSEXW {
+
+    // 1. Top-level invisible message window — NEVER parented to Shell_TrayWnd so it ALWAYS receives
+    //    WM_DEVICECHANGE (USB + Bluetooth), WM_POWERBROADCAST, WM_SETTINGCHANGE, and TaskbarCreated!
+    let msg_class = to_wide_null("KeyBatMsgWnd");
+    let msg_wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinst,
-        lpszClassName: class_name.as_ptr(),
+        lpszClassName: msg_class.as_ptr(),
         ..unsafe { zeroed() }
     };
-    unsafe { RegisterClassExW(&wc) };
+    unsafe { RegisterClassExW(&msg_wc) };
 
     let title = to_wide_null("KeyBatMonitor");
-    let hwnd = unsafe {
+    let msg_hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            class_name.as_ptr(),
+            0,
+            msg_class.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        )
+    };
+    if msg_hwnd.is_null() {
+        return;
+    }
+
+    // Register for ALL device interface arrivals/removals (USB HID + Bluetooth Classic/LE!).
+    let mut dbi: DEV_BROADCAST_DEVICEINTERFACE_W = unsafe { zeroed() };
+    dbi.dbcc_size = size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32;
+    dbi.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+    let dev_notify = unsafe {
+        RegisterDeviceNotificationW(
+            msg_hwnd,
+            &dbi as *const _ as *const _,
+            DEVICE_NOTIFY_WINDOW_HANDLE | DEVICE_NOTIFY_ALL_INTERFACE_CLASSES,
+        )
+    };
+
+    // 2. Separate layered taskbar widget window (gets SetParent'd inside Shell_TrayWnd).
+    let widget_class = to_wide_null("KeyBatTaskbarWidgetWnd");
+    let widget_wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(widget_wnd_proc),
+        hInstance: hinst,
+        lpszClassName: widget_class.as_ptr(),
+        ..unsafe { zeroed() }
+    };
+    unsafe { RegisterClassExW(&widget_wc) };
+
+    let widget_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            widget_class.as_ptr(),
             title.as_ptr(),
             WS_POPUP,
             0,
@@ -1229,14 +1300,14 @@ fn main() {
             null(),
         )
     };
-    if hwnd.is_null() {
+    if widget_hwnd.is_null() {
         return;
     }
 
     let tt_cls = to_wide_null("tooltips_class32");
     let tooltip_hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST,
+            0,
             tt_cls.as_ptr(),
             null(),
             WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
@@ -1244,7 +1315,7 @@ fn main() {
             0,
             0,
             0,
-            hwnd,
+            widget_hwnd,
             null_mut(),
             hinst,
             null(),
@@ -1255,8 +1326,8 @@ fn main() {
         let ti = ToolInfoW {
             cb_size: size_of::<ToolInfoW>() as u32,
             u_flags: TTF_IDISHWND | TTF_SUBCLASS,
-            hwnd,
-            u_id: hwnd as usize,
+            hwnd: widget_hwnd,
+            u_id: widget_hwnd as usize,
             rect: RECT {
                 left: 0,
                 top: 0,
@@ -1279,16 +1350,17 @@ fn main() {
         }
     }
 
-    let hwnd_raw = hwnd as usize;
+    let msg_hwnd_raw = msg_hwnd as usize;
     let snapshot = Arc::new(Mutex::new(Snapshot::default()));
     let worker = Worker::start(Arc::clone(&snapshot), move || {
-        unsafe { PostMessageW(hwnd_raw as HWND, WM_DATA_UPDATED, 0, 0) };
+        unsafe { PostMessageW(msg_hwnd_raw as HWND, WM_DATA_UPDATED, 0, 0) };
     });
 
     let _ = APP.set(Mutex::new(AppState {
         snapshot,
         worker,
-        widget_hwnd: hwnd as usize,
+        msg_hwnd: msg_hwnd as usize,
+        widget_hwnd: widget_hwnd as usize,
         tray_parent: 0,
         tooltip_hwnd: tooltip_hwnd as usize,
         backup_icon: 0,
@@ -1303,12 +1375,12 @@ fn main() {
         last_y: 0,
     }));
 
-    sync_backup_icon(hwnd, true);
+    sync_backup_icon(msg_hwnd, true);
     refresh_widget(true);
 
     unsafe {
-        SetTimer(hwnd, TIMER_POLL_ID, POLL_INTERVAL_MS, None);
-        SetTimer(hwnd, TIMER_LAYOUT_ID, LAYOUT_CHECK_MS, None);
+        SetTimer(msg_hwnd, TIMER_POLL_ID, POLL_INTERVAL_MS, None);
+        SetTimer(msg_hwnd, TIMER_LAYOUT_ID, LAYOUT_CHECK_MS, None);
     }
 
     let mut msg: MSG = unsafe { zeroed() };
@@ -1319,6 +1391,9 @@ fn main() {
         }
     }
 
+    if !dev_notify.is_null() {
+        unsafe { UnregisterDeviceNotification(dev_notify) };
+    }
     if !mutex.is_null() {
         unsafe { CloseHandle(mutex) };
     }

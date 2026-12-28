@@ -416,9 +416,9 @@ fn worker_loop<F>(
                     let mut q = [0u8; 64];
                     q[0] = 0xB5;
                     q[1] = 0x03;
-                    if overlapped_write(g6.handle.0, io_ev, &q, 200) {
+                    if overlapped_write(g6.handle.0, io_ev, &q, 150) {
                         for _ in 0..2 {
-                            match overlapped_read(g6.handle.0, io_ev, 64, 250) {
+                            match overlapped_read(g6.handle.0, io_ev, 64, 180) {
                                 Ok(Some(r)) => {
                                     if let Some(p) = parse_b6_e5(&r) {
                                         last_profile = Some(p);
