@@ -425,7 +425,7 @@ fn refresh_widget(redraw: bool) {
         }
     };
 
-    if !bar_enabled {
+    if !bar_enabled || (!snap.keyboard.connected && !snap.mouse.connected && snap.bt_others.is_empty()) {
         hide_now(bar_visible);
         return;
     }

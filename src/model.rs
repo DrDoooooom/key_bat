@@ -28,14 +28,6 @@ impl ChargingState {
     pub fn is_powered(self) -> bool {
         matches!(self, ChargingState::Charging | ChargingState::Full)
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ChargingState::NotCharging => "",
-            ChargingState::Charging => " (Charging)",
-            ChargingState::Full => " (Full)",
-        }
-    }
 }
 
 /// G6 HE profile IDs verified live on 3434:D05A / 3434:D09D:
