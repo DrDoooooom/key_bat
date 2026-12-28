@@ -699,3 +699,78 @@ fn handle_g6_input<F>(
         update_snapshot(snapshot, on_update, next);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_g6_b4_06_captures() {
+        let mut ddm = [0u8; 64];
+        ddm[0] = 0xB4;
+        ddm[1] = 0x06;
+        ddm[2] = 0x00;
+        ddm[20] = 0x5D; // 93%, discharging
+        assert_eq!(parse_b4_06(&ddm), Some((MouseProfile::Ddm, 93, ChargingState::NotCharging)));
+
+        let mut hero = ddm;
+        hero[2] = 0x01;
+        assert_eq!(parse_b4_06(&hero), Some((MouseProfile::Hero, 93, ChargingState::NotCharging)));
+
+        let mut tac = ddm;
+        tac[2] = 0x02;
+        assert_eq!(parse_b4_06(&tac), Some((MouseProfile::Tac, 93, ChargingState::NotCharging)));
+
+        let mut melee = ddm;
+        melee[2] = 0x03;
+        assert_eq!(parse_b4_06(&melee), Some((MouseProfile::Melee, 93, ChargingState::NotCharging)));
+
+        let mut chg = hero;
+        chg[20] = 0xDD; // 93% | 0x80
+        assert_eq!(parse_b4_06(&chg), Some((MouseProfile::Hero, 93, ChargingState::Charging)));
+
+        // Reject bad header, short slice, and >100% battery.
+        let mut bad_pct = ddm;
+        bad_pct[20] = 0x65; // 101%
+        assert_eq!(parse_b4_06(&bad_pct), None);
+        assert_eq!(parse_b4_06(&ddm[..20]), None);
+        let mut bad_hdr = ddm;
+        bad_hdr[0] = 0xB6;
+        assert_eq!(parse_b4_06(&bad_hdr), None);
+    }
+
+    #[test]
+    fn parses_g6_profile_events_and_link_state() {
+        assert_eq!(parse_b6_e5(&[0xB6, 0xE5, 0x00]), Some(MouseProfile::Ddm));
+        assert_eq!(parse_b6_e5(&[0xB6, 0xE5, 0x02]), Some(MouseProfile::Tac));
+        assert_eq!(parse_b6_e5(&[0xB6, 0xE5, 0x01]), Some(MouseProfile::Hero));
+        assert_eq!(parse_b6_e5(&[0xB6, 0xE5, 0x03]), Some(MouseProfile::Melee));
+        assert_eq!(parse_b6_e5(&[0xB6, 0x03, 0x01]), None);
+        assert_eq!(parse_b6_e5(&[0xB6, 0xE5]), None);
+
+        // Live 3434:D05A B5 03 -> B6 03 captures
+        assert_eq!(parse_b6_03_link(&[0xB6, 0x03, 0x01, 0x34, 0x34, 0x9D, 0xD0, 0x01]), Some(true));
+        assert_eq!(parse_b6_03_link(&[0xB6, 0x03, 0x01, 0x34, 0x34, 0x9D, 0xD0, 0x00]), Some(false));
+        assert_eq!(parse_b6_03_link(&[0xB6, 0x03, 0x01]), None);
+    }
+
+    #[test]
+    fn parses_real_k8_a4_captures() {
+        // USB full: 00 A4 64 37 10 02 01 00
+        let usb_full = [0x00, 0xA4, 0x64, 0x37, 0x10, 0x02, 0x01, 0x00];
+        assert_eq!(parse_k8_a4(&usb_full), Some((100, 4151, ChargingState::Full, Transport::Usb)));
+
+        // USB charging: 00 A4 64 22 10 01 01 00
+        let usb_chg = [0x00, 0xA4, 0x64, 0x22, 0x10, 0x01, 0x01, 0x00];
+        assert_eq!(parse_k8_a4(&usb_chg), Some((100, 4130, ChargingState::Charging, Transport::Usb)));
+
+        // 2.4 GHz discharging: 00 A4 62 FA 0F 00 04 00
+        let rf = [0x00, 0xA4, 0x62, 0xFA, 0x0F, 0x00, 0x04, 0x00];
+        assert_eq!(parse_k8_a4(&rf), Some((98, 4090, ChargingState::NotCharging, Transport::Wireless24g)));
+
+        // Unhandled / bad values
+        assert_eq!(parse_k8_a4(&[0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), None);
+        assert_eq!(parse_k8_a4(&[0x00, 0xA4, 0x65, 0x00, 0x10, 0x00, 0x04, 0x00]), None);
+        assert_eq!(parse_k8_a4(&[0x00, 0xA4, 0x50]), None);
+    }
+}

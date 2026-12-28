@@ -834,3 +834,70 @@ pub fn render_history_window(
     let entries = load_history(range_secs);
     render_history_with_entries(width, height, range_secs, dark, hovered, entries, now_unix())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(ts: u64, tr: &str, pct: u8, charging: u8) -> HistoryEntry {
+        HistoryEntry {
+            ts,
+            device: "K8 Max".into(),
+            transport: tr.into(),
+            pct,
+            charging,
+            mv: None,
+            profile: String::new(),
+        }
+    }
+
+    #[test]
+    fn median3_suppresses_rgb_voltage_spikes() {
+        assert_eq!(median3(&[90]), 90);
+        assert_eq!(median3(&[90, 92]), 91);
+        assert_eq!(median3(&[90, 95, 90]), 90);
+        assert_eq!(median3(&[91, 90, 91]), 91);
+        assert_eq!(median3(&[88, 92, 90]), 90);
+    }
+
+    #[test]
+    fn short_transport_labels() {
+        assert_eq!(short_transport("2.4 GHz"), "2.4G");
+        assert_eq!(short_transport("Bluetooth"), "BT");
+        assert_eq!(short_transport("USB"), "USB");
+        assert_eq!(short_transport("unknown"), "?");
+    }
+
+    #[test]
+    fn history_logger_deadband_and_debounce() {
+        let mut log = HistoryLogger::default();
+        // First sample always recorded.
+        assert!(log.should_record(1000, "K8 Max", 91, 0, "2.4 GHz", ""));
+        // ±1% jitter 45s later is rejected.
+        assert!(!log.should_record(1045, "K8 Max", 90, 0, "2.4 GHz", ""));
+        // ±1% after 300s is accepted.
+        assert!(log.should_record(1305, "K8 Max", 90, 0, "2.4 GHz", ""));
+        // Charging flip is always accepted immediately.
+        assert!(log.should_record(1310, "K8 Max", 90, 1, "USB", ""));
+        // Profile bounce within 15s is rejected; after 15s accepted.
+        assert!(log.should_record(2000, "G6 HE", 93, 0, "2.4 GHz", "DDM"));
+        assert!(!log.should_record(2005, "G6 HE", 93, 0, "2.4 GHz", "Hero Shooters"));
+        assert!(log.should_record(2020, "G6 HE", 93, 0, "2.4 GHz", "Hero Shooters"));
+    }
+
+    #[test]
+    fn transport_drain_summary_separates_24g_and_bt() {
+        let entries = vec![
+            mk(0, "2.4 GHz", 100, 0),
+            mk(7200, "2.4 GHz", 96, 0), // 2%/h on 2.4G
+            mk(7260, "Bluetooth", 96, 0),
+            mk(14460, "Bluetooth", 94, 0), // 1%/h on BT
+        ];
+        let summary = transport_drain_summary(&entries).unwrap();
+        assert!(summary.contains("2.4G: 2.0%/h"), "got: {summary}");
+        assert!(summary.contains("BT: 1.0%/h"), "got: {summary}");
+
+        let chg = vec![mk(0, "2.4 GHz", 90, 0), mk(3600, "USB", 90, 1)];
+        assert_eq!(transport_drain_summary(&chg).as_deref(), Some("Charging"));
+    }
+}
