@@ -30,9 +30,8 @@ impl ChargingState {
     }
 }
 
-/// G6 HE profile IDs verified live on 3434:D05A / 3434:D09D:
-/// 0x00 = DDM (#984DFF), 0x02 = Tac Shooters (#FFD12E), 0x01 = Hero Shooters (#F54242).
-/// Melee/Souls Like (#0D99FF) has no puck button assigned yet; kept distinct when seen.
+/// G6 HE profile indices verified live on 3434:D05A / 3434:D09D.
+/// Display names & hex colors are customizable via %LOCALAPPDATA%\KeyBatMonitor\config.ini.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseProfile {
     Ddm,
@@ -53,24 +52,22 @@ impl MouseProfile {
         }
     }
 
-    pub fn name(self) -> String {
+    pub fn raw_index(self) -> u8 {
         match self {
-            MouseProfile::Ddm => "DDM".to_string(),
-            MouseProfile::Tac => "Tac Shooters".to_string(),
-            MouseProfile::Hero => "Hero Shooters".to_string(),
-            MouseProfile::Melee => "Melee/Souls Like".to_string(),
-            MouseProfile::Other(n) => format!("Profile {}", n + 1),
+            MouseProfile::Ddm => 0x00,
+            MouseProfile::Hero => 0x01,
+            MouseProfile::Tac => 0x02,
+            MouseProfile::Melee => 0x03,
+            MouseProfile::Other(n) => n,
         }
     }
 
+    pub fn name(self) -> String {
+        crate::config::profile_name(self.raw_index())
+    }
+
     pub fn color_rgb(self) -> (u8, u8, u8) {
-        match self {
-            MouseProfile::Ddm => (0x98, 0x4D, 0xFF),   // #984DFF
-            MouseProfile::Tac => (0xFF, 0xD1, 0x2E),   // #FFD12E
-            MouseProfile::Hero => (0xF5, 0x42, 0x42),  // #F54242
-            MouseProfile::Melee => (0x0D, 0x99, 0xFF), // #0D99FF
-            MouseProfile::Other(_) => (0xD0, 0xD0, 0xD0),
-        }
+        crate::config::profile_color(self.raw_index())
     }
 }
 

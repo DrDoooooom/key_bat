@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod bluetooth;
+mod config;
 mod hid;
 mod history;
 mod keychron;
@@ -89,9 +90,6 @@ const CMD_INFO_MOUSE: usize = 9001;
 const CMD_INFO_KB: usize = 9002;
 const VK_ESCAPE: usize = 0x1B;
 
-const LAUNCHER_CHROME_PROXY: &str = r"C:\Program Files\Google\Chrome\Application\chrome_proxy.exe";
-const LAUNCHER_ARGS: &str =
-    r#"--profile-directory="<profile>" --app-id=<app-id>"#;
 const LAUNCHER_FALLBACK_URL: &str = "https://launcher.keychron.com/";
 
 // Tooltip Win32 constants
@@ -142,6 +140,47 @@ static DARK_THEME: AtomicBool = AtomicBool::new(true);
 static HISTORY_HWND: AtomicUsize = AtomicUsize::new(0);
 static HISTORY_RANGE_SECS: AtomicU64 = AtomicU64::new(86_400);
 static HISTORY_HOVER: AtomicU32 = AtomicU32::new(0);
+static HISTORY_HOVER_SAMPLE: AtomicU32 = AtomicU32::new(u32::MAX);
+static HISTORY_CACHE: OnceLock<Mutex<Option<(u64, u64, Vec<history::HistoryEntry>)>>> = OnceLock::new();
+
+fn history_cache_get(range_secs: u64) -> (Vec<history::HistoryEntry>, u64) {
+    let m = HISTORY_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = m.lock().unwrap();
+    if let Some((cached_range, cached_now, ref entries)) = *guard {
+        if cached_range == range_secs {
+            return (entries.clone(), cached_now);
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let entries = history::load_history(range_secs);
+    *guard = Some((range_secs, now, entries.clone()));
+    (entries, now)
+}
+
+fn history_cache_clear() {
+    if let Some(m) = HISTORY_CACHE.get() {
+        *m.lock().unwrap() = None;
+    }
+    HISTORY_HOVER_SAMPLE.store(u32::MAX, Ordering::Relaxed);
+}
+
+fn encode_sample(s: Option<(usize, usize)>) -> u32 {
+    match s {
+        Some((d, i)) => ((d.min(0xFFFF) as u32) << 16) | (i.min(0xFFFF) as u32),
+        None => u32::MAX,
+    }
+}
+
+fn decode_sample(code: u32) -> Option<(usize, usize)> {
+    if code == u32::MAX {
+        None
+    } else {
+        Some(((code >> 16) as usize, (code & 0xFFFF) as usize))
+    }
+}
 static OPEN_MENU: AtomicUsize = AtomicUsize::new(0);
 static APP: OnceLock<Mutex<AppState>> = OnceLock::new();
 
@@ -634,26 +673,57 @@ fn set_tooltip_text(tooltip_hwnd: HWND, owner_hwnd: HWND, text: &str) {
     }
 }
 
+fn find_launcher_shortcut_in(dir: &Path, depth: u8) -> Option<std::path::PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            if let Some(found) = find_launcher_shortcut_in(&path, depth - 1) {
+                return Some(found);
+            }
+        } else if ft.is_file() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".lnk") && lower.contains("keychron") && lower.contains("launcher") {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_launcher_shortcut() -> Option<std::path::PathBuf> {
+    for env_key in ["APPDATA", "ProgramData"] {
+        if let Some(base) = env::var_os(env_key) {
+            let start_menu = std::path::PathBuf::from(base)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs");
+            if let Some(found) = find_launcher_shortcut_in(&start_menu, 3) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn open_launcher() {
     let op = to_wide_null("open");
-    if Path::new(LAUNCHER_CHROME_PROXY).exists() {
-        let exe = to_wide_null(LAUNCHER_CHROME_PROXY);
-        let args = to_wide_null(LAUNCHER_ARGS);
-        unsafe {
-            ShellExecuteW(
-                null_mut(),
-                op.as_ptr(),
-                exe.as_ptr(),
-                args.as_ptr(),
-                null(),
-                1,
-            );
-        }
-    } else {
-        let url = to_wide_null(LAUNCHER_FALLBACK_URL);
-        unsafe {
-            ShellExecuteW(null_mut(), op.as_ptr(), url.as_ptr(), null(), null(), 1);
-        }
+    let target = config::launcher_override()
+        .map(str::to_string)
+        .or_else(|| find_launcher_shortcut().map(|p| p.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| LAUNCHER_FALLBACK_URL.to_string());
+    let w = to_wide_null(&target);
+    unsafe {
+        ShellExecuteW(null_mut(), op.as_ptr(), w.as_ptr(), null(), null(), 1);
     }
 }
 
@@ -720,9 +790,29 @@ unsafe extern "system" fn history_wnd_proc(
             0
         }
         WM_MOUSEMOVE => {
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let w = (rc.right - rc.left).max(360) as u32;
+            let h = (rc.bottom - rc.top).max(260) as u32;
+            let mx = (lparam & 0xFFFF) as i16 as f32;
+            let my = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+
             let hit = hit_history_btn(hwnd, lparam);
-            let code = hover_to_code(hit);
-            if HISTORY_HOVER.swap(code, Ordering::Relaxed) != code {
+            let btn_code = hover_to_code(hit);
+            let btn_changed = HISTORY_HOVER.swap(btn_code, Ordering::Relaxed) != btn_code;
+
+            let range = HISTORY_RANGE_SECS.load(Ordering::Relaxed);
+            let sample_hit = if hit.is_some() {
+                None
+            } else {
+                let (entries, now) = history_cache_get(range);
+                history::hit_history_sample(w, h, range, &entries, now, mx, my)
+            };
+            let sample_code = encode_sample(sample_hit);
+            let sample_changed =
+                HISTORY_HOVER_SAMPLE.swap(sample_code, Ordering::Relaxed) != sample_code;
+
+            if btn_changed || sample_changed {
                 InvalidateRect(hwnd, null(), 0);
             }
             0
@@ -732,15 +822,18 @@ unsafe extern "system" fn history_wnd_proc(
                 match action {
                     HistoryAction::Range24h => {
                         HISTORY_RANGE_SECS.store(86_400, Ordering::Relaxed);
+                        history_cache_clear();
                         InvalidateRect(hwnd, null(), 0);
                     }
                     HistoryAction::Range7d => {
                         HISTORY_RANGE_SECS.store(7 * 86_400, Ordering::Relaxed);
+                        history_cache_clear();
                         InvalidateRect(hwnd, null(), 0);
                     }
                     HistoryAction::OpenCsv => open_history_csv(),
                     HistoryAction::ClearHistory => {
                         clear_history();
+                        history_cache_clear();
                         InvalidateRect(hwnd, null(), 0);
                     }
                 }
@@ -755,12 +848,18 @@ unsafe extern "system" fn history_wnd_proc(
             let w = (rc.right - rc.left).max(360) as u32;
             let h = (rc.bottom - rc.top).max(260) as u32;
             let hover = code_to_hover(HISTORY_HOVER.load(Ordering::Relaxed));
+            let hover_sample = decode_sample(HISTORY_HOVER_SAMPLE.load(Ordering::Relaxed));
+            let range = HISTORY_RANGE_SECS.load(Ordering::Relaxed);
+            let (entries, now) = history_cache_get(range);
             let pm = render_history_window(
                 w,
                 h,
-                HISTORY_RANGE_SECS.load(Ordering::Relaxed),
+                range,
                 is_dark_taskbar(),
                 hover,
+                hover_sample,
+                entries,
+                now,
             );
 
             let src = pm.data();
@@ -803,6 +902,7 @@ unsafe extern "system" fn history_wnd_proc(
         WM_DESTROY => {
             HISTORY_HWND.store(0, Ordering::SeqCst);
             HISTORY_HOVER.store(0, Ordering::Relaxed);
+            history_cache_clear();
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1031,6 +1131,7 @@ unsafe extern "system" fn wnd_proc(
             refresh_open_menu_text();
             let hh = HISTORY_HWND.load(Ordering::SeqCst) as HWND;
             if !hh.is_null() {
+                history_cache_clear();
                 InvalidateRect(hh, null(), 0);
             }
             0
@@ -1274,16 +1375,16 @@ fn main() {
                 history::HistoryEntry { ts: now - 26_000, device: "K8 Max".into(), transport: "Bluetooth".into(), pct: 87, charging: 0, mv: None, profile: "".into() },
                 history::HistoryEntry { ts: now - 14_000, device: "K8 Max".into(), transport: "USB".into(), pct: 87, charging: 1, mv: Some(4130), profile: "".into() },
                 history::HistoryEntry { ts: now, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 94, charging: 0, mv: Some(4057), profile: "".into() },
-                history::HistoryEntry { ts: now - 76_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 100, charging: 0, mv: None, profile: "DDM".into() },
-                history::HistoryEntry { ts: now - 60_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 94, charging: 0, mv: None, profile: "Tac Shooters".into() },
-                history::HistoryEntry { ts: now - 42_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 82, charging: 0, mv: None, profile: "Hero Shooters".into() },
-                history::HistoryEntry { ts: now - 24_000, device: "G6 HE".into(), transport: "Bluetooth".into(), pct: 76, charging: 0, mv: None, profile: "Melee/Souls Like".into() },
-                history::HistoryEntry { ts: now - 10_000, device: "G6 HE".into(), transport: "Bluetooth".into(), pct: 72, charging: 0, mv: None, profile: "DDM".into() },
-                history::HistoryEntry { ts: now, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 70, charging: 0, mv: None, profile: "DDM".into() },
+                history::HistoryEntry { ts: now - 76_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 100, charging: 0, mv: None, profile: config::profile_name(0) },
+                history::HistoryEntry { ts: now - 60_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 94, charging: 0, mv: None, profile: config::profile_name(2) },
+                history::HistoryEntry { ts: now - 42_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 82, charging: 0, mv: None, profile: config::profile_name(1) },
+                history::HistoryEntry { ts: now - 24_000, device: "G6 HE".into(), transport: "Bluetooth".into(), pct: 76, charging: 0, mv: None, profile: config::profile_name(3) },
+                history::HistoryEntry { ts: now - 10_000, device: "G6 HE".into(), transport: "Bluetooth".into(), pct: 72, charging: 0, mv: None, profile: config::profile_name(0) },
+                history::HistoryEntry { ts: now, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 70, charging: 0, mv: None, profile: config::profile_name(0) },
                 history::HistoryEntry { ts: now - 40_000, device: "Sony WH-CH520".into(), transport: "Bluetooth".into(), pct: 85, charging: 0, mv: None, profile: "".into() },
                 history::HistoryEntry { ts: now, device: "Sony WH-CH520".into(), transport: "Bluetooth".into(), pct: 80, charging: 0, mv: None, profile: "".into() },
             ];
-            let pm = history::render_history_with_entries(720, 480, 86_400, true, Some(HistoryAction::OpenCsv), entries, now);
+            let pm = history::render_history_with_hover(720, 480, 86_400, true, Some(HistoryAction::OpenCsv), Some((1, 2)), entries, now);
             let _ = pm.save_png(p);
         }
         return;

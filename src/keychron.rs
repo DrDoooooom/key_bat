@@ -42,8 +42,7 @@ fn is_g6_he_bt(dev: &ConnectedBtDevice) -> bool {
 
 fn is_k8_max_bt(dev: &ConnectedBtDevice) -> bool {
     let n = dev.name.to_ascii_lowercase();
-    let id = dev.instance_id.to_ascii_uppercase();
-    n.contains("keychron k8 max") || id.contains("<redacted>")
+    n.contains("keychron k8 max")
 }
 
 fn parse_b4_06(pkt: &[u8]) -> Option<(MouseProfile, u8, ChargingState)> {
@@ -112,7 +111,8 @@ struct ActiveK8 {
 }
 
 fn find_k8_hid(entries: &[HidDeviceInfo]) -> Option<&HidDeviceInfo> {
-    // Prefer wired USB (3434:0A80) over 2.4 GHz (3434:D030).
+    // Prefer wired USB (3434:0A80), then 2.4 GHz (3434:D030), then any other
+    // Keychron QMK raw-HID (0xFF60) device excluding G6 HE PIDs.
     entries
         .iter()
         .find(|e| e.pid == K8_MAX_WIRED_PID && e.usage_page == 0xFF60 && e.out_len > 0 && e.in_len > 0)
@@ -120,6 +120,15 @@ fn find_k8_hid(entries: &[HidDeviceInfo]) -> Option<&HidDeviceInfo> {
             entries
                 .iter()
                 .find(|e| e.pid == K8_MAX_DONGLE_PID && e.usage_page == 0xFF60 && e.out_len > 0 && e.in_len > 0)
+        })
+        .or_else(|| {
+            entries.iter().find(|e| {
+                e.pid != G6_HE_WIRED_PID
+                    && e.pid != G6_HE_DONGLE_PID
+                    && e.usage_page == 0xFF60
+                    && e.out_len > 0
+                    && e.in_len > 0
+            })
         })
 }
 

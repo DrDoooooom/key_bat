@@ -330,18 +330,22 @@ fn draw_dot(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, col: Color) {
 }
 
 fn profile_color(profile: &str) -> Color {
-    let p = profile.to_ascii_lowercase();
-    if p.contains("ddm") {
-        c_rgba(0x98, 0x4D, 0xFF, 255) // #984DFF
-    } else if p.contains("tac") {
-        c_rgba(0xFF, 0xD1, 0x2E, 255) // #FFD12E
-    } else if p.contains("hero") {
-        c_rgba(0xF5, 0x42, 0x42, 255) // #F54242
-    } else if p.contains("melee") || p.contains("souls") {
-        c_rgba(0x0D, 0x99, 0xFF, 255) // #0D99FF
-    } else {
-        c_rgba(0xC8, 0xCF, 0xDC, 255)
+    if let Some((r, g, b)) = crate::config::profile_color_by_name(profile) {
+        return c_rgba(r, g, b, 255);
     }
+    c_rgba(0xC8, 0xCF, 0xDC, 255)
+}
+
+fn short_legend_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("Profile ") {
+        if rest.chars().all(|c| c.is_ascii_digit()) {
+            return format!("P{rest}");
+        }
+    }
+    let before_slash = trimmed.split('/').next().unwrap_or(trimmed).trim();
+    let first = before_slash.split_whitespace().next().unwrap_or(before_slash);
+    first.chars().take(10).collect()
 }
 
 fn short_transport(tr: &str) -> &'static str {
@@ -479,12 +483,102 @@ pub fn history_buttons(width: u32, height: u32) -> Vec<HistoryButton> {
     ]
 }
 
-pub fn render_history_with_entries(
+fn format_relative_age(ts: u64, now: u64) -> String {
+    let diff = now.saturating_sub(ts);
+    if diff < 60 {
+        "Just now".to_string()
+    } else if diff < 3_600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        let h = diff / 3_600;
+        let m = (diff % 3_600) / 60;
+        if m == 0 {
+            format!("{h}h ago")
+        } else {
+            format!("{h}h {m}m ago")
+        }
+    } else {
+        let d = diff / 86_400;
+        let h = (diff % 86_400) / 3_600;
+        if h == 0 {
+            format!("{d}d ago")
+        } else {
+            format!("{d}d {h}h ago")
+        }
+    }
+}
+
+/// Identifies the hovered `(device_index, sample_index)` inside the rendered history cards.
+pub fn hit_history_sample(
+    width: u32,
+    height: u32,
+    range_secs: u64,
+    entries: &[HistoryEntry],
+    now: u64,
+    cx: f32,
+    cy: f32,
+) -> Option<(usize, usize)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, Vec<&HistoryEntry>> = HashMap::new();
+    for e in entries {
+        if !grouped.contains_key(&e.device) {
+            order.push(e.device.clone());
+        }
+        grouped.entry(e.device.clone()).or_default().push(e);
+    }
+    order.sort_by_key(|n| {
+        if n.contains("K8") {
+            (0, n.clone())
+        } else if n.contains("G6") {
+            (1, n.clone())
+        } else {
+            (2, n.clone())
+        }
+    });
+    if order.is_empty() {
+        return None;
+    }
+
+    let w = width as f32;
+    let pad = 20.0;
+    let t_min = now.saturating_sub(range_secs);
+    let span = (range_secs as f32).max(1.0);
+    let avail_h = (height as f32 - 56.0 - 54.0).max(140.0);
+    let count = order.len().min(4);
+    let gap = 12.0;
+    let card_h = ((avail_h - gap * (count as f32 - 1.0)) / count as f32).clamp(90.0, 146.0);
+    let mut y = 50.0;
+
+    for (dev_idx, name) in order.iter().take(count).enumerate() {
+        let gx = pad + 40.0;
+        let gy = y + 34.0;
+        let gw = (w - pad * 2.0 - 54.0).max(80.0);
+        let gh = (card_h - 60.0).max(32.0);
+        if cx >= gx - 8.0 && cx <= gx + gw + 8.0 && cy >= gy - 6.0 && cy <= gy + gh + 6.0 {
+            let list = &grouped[name];
+            let mut best: Option<(usize, f32)> = None;
+            for (i, e) in list.iter().enumerate() {
+                let tx = ((e.ts.saturating_sub(t_min)) as f32 / span).clamp(0.0, 1.0);
+                let px = gx + tx * gw;
+                let dist = (px - cx).abs();
+                if best.map_or(true, |(_, bd)| dist <= bd) {
+                    best = Some((i, dist));
+                }
+            }
+            return best.map(|(i, _)| (dev_idx, i));
+        }
+        y += card_h + gap;
+    }
+    None
+}
+
+pub fn render_history_with_hover(
     width: u32,
     height: u32,
     range_secs: u64,
     dark: bool,
     hovered: Option<HistoryAction>,
+    hover_sample: Option<(usize, usize)>,
     entries: Vec<HistoryEntry>,
     now: u64,
 ) -> Pixmap {
@@ -578,8 +672,9 @@ pub fn render_history_with_entries(
     let gap = 12.0;
     let card_h = ((avail_h - gap * (count as f32 - 1.0)) / count as f32).clamp(90.0, 146.0);
     let mut y = 50.0;
+    let mut deferred_tooltip: Option<(f32, f32, f32, f32, f32, f32, Color, String, String)> = None;
 
-    for name in order.iter().take(count) {
+    for (dev_idx, name) in order.iter().take(count).enumerate() {
         let list = &grouped[name];
         let last = list.last().unwrap();
         let is_g6 = name.contains("G6");
@@ -615,17 +710,15 @@ pub fn render_history_with_entries(
         draw_text_at(&mut pm, pad + 28.0, y + 9.5, &title, 13.0, text_main);
 
         if is_g6 {
-            // Keep compact 4-profile color legend right-aligned on the G6 HE header.
-            let legend = [
-                ("DDM", c_rgba(0x98, 0x4D, 0xFF, 255), 210.0),
-                ("Tac", c_rgba(0xFF, 0xD1, 0x2E, 255), 160.0),
-                ("Hero", c_rgba(0xF5, 0x42, 0x42, 255), 114.0),
-                ("Melee", c_rgba(0x0D, 0x99, 0xFF, 255), 62.0),
-            ];
-            for (lbl, col, right_off) in legend {
-                let lx = w - pad - right_off;
-                draw_dot(&mut pm, lx, y + 17.5, 3.2, col);
-                draw_text_at(&mut pm, lx + 7.0, y + 11.0, lbl, 10.5, text_dim);
+            // Dynamically lay out configured profile legend right-aligned on the G6 HE header.
+            let mut right_edge = w - pad - 14.0;
+            for (raw_lbl, (r, g, b)) in crate::config::profile_legend().into_iter().rev() {
+                let lbl = short_legend_label(&raw_lbl);
+                let tw = measure_text_width(&lbl, 10.5);
+                let lx = right_edge - tw - 7.0;
+                draw_dot(&mut pm, lx, y + 17.5, 3.2, c_rgba(r, g, b, 255));
+                draw_text_at(&mut pm, lx + 7.0, y + 11.0, &lbl, 10.5, text_dim);
+                right_edge = lx - 12.0;
             }
         } else if let Some(est) = transport_drain_summary(list) {
             let ew = measure_text_width(&est, 11.0);
@@ -779,7 +872,91 @@ pub fn render_history_with_entries(
             draw_dot(&mut pm, lx, ly, 3.2, lcol);
         }
 
+        // Crosshair + highlighted point + deferred tooltip pill when hovering a sample on this card.
+        if let Some((h_dev, h_idx)) = hover_sample {
+            if h_dev == dev_idx {
+                if let (Some(e), Some(&(hx, hy, _, hcol, _))) = (list.get(h_idx), pts.get(h_idx)) {
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(hx, gy);
+                    pb.line_to(hx, gy + gh);
+                    if let Some(vline) = pb.finish() {
+                        let vc = if dark {
+                            c_rgba(0xFF, 0xFF, 0xFF, 72)
+                        } else {
+                            c_rgba(0x18, 0x1C, 0x24, 58)
+                        };
+                        let st = Stroke { width: 1.0, ..Stroke::default() };
+                        pm.stroke_path(&vline, &paint_solid(vc), &st, Transform::identity(), None);
+                    }
+                    draw_dot(&mut pm, hx, hy, 5.6, hcol);
+                    draw_dot(&mut pm, hx, hy, 3.4, card_bg);
+                    draw_dot(&mut pm, hx, hy, 2.2, hcol);
+
+                    let head = match e.charging {
+                        1 => {
+                            if let Some(mv) = e.mv {
+                                format!("Charging · {} · {mv} mV", e.transport)
+                            } else {
+                                format!("Charging · {}", e.transport)
+                            }
+                        }
+                        2 => {
+                            if let Some(mv) = e.mv {
+                                format!("Full · {} · {mv} mV", e.transport)
+                            } else {
+                                format!("Full · {}", e.transport)
+                            }
+                        }
+                        _ => {
+                            if let Some(mv) = e.mv {
+                                format!("{}% · {} · {mv} mV", e.pct, e.transport)
+                            } else {
+                                format!("{}% · {}", e.pct, e.transport)
+                            }
+                        }
+                    };
+                    let age = format_relative_age(e.ts, now);
+                    let sub = if is_g6 && !e.profile.is_empty() {
+                        format!("{} · {age}", e.profile)
+                    } else {
+                        age
+                    };
+                    deferred_tooltip = Some((hx, hy, gx, gy, gw, gh, hcol, head, sub));
+                }
+            }
+        }
+
         y += card_h + gap;
+    }
+
+    // Draw hover tooltip on top of all cards so it is never clipped or occluded.
+    if let Some((hx, hy, gx, gy, gw, gh, accent, line1, line2)) = deferred_tooltip {
+        let w1 = measure_text_width(&line1, 11.2);
+        let w2 = measure_text_width(&line2, 9.8);
+        let pw = w1.max(w2) + 18.0;
+        let ph = 35.0;
+        let tx = if hx + 10.0 + pw <= gx + gw {
+            hx + 10.0
+        } else {
+            (hx - 10.0 - pw).max(gx)
+        };
+        let ty = if hy - ph - 8.0 >= gy {
+            hy - ph - 8.0
+        } else {
+            (hy + 10.0).min((gy + gh - ph).max(gy))
+        };
+        if let Some(box_p) = rr_path(tx, ty, pw, ph, 7.0) {
+            let tf = if dark {
+                c_rgba(0x11, 0x15, 0x1E, 245)
+            } else {
+                c_rgba(0xFF, 0xFF, 0xFF, 248)
+            };
+            pm.fill_path(&box_p, &paint_solid(tf), FillRule::Winding, Transform::identity(), None);
+            let st = Stroke { width: 1.2, ..Stroke::default() };
+            pm.stroke_path(&box_p, &paint_solid(accent), &st, Transform::identity(), None);
+        }
+        draw_text_at(&mut pm, tx + 9.0, ty + 4.5, &line1, 11.2, text_main);
+        draw_text_at(&mut pm, tx + 9.0, ty + 19.5, &line2, 9.8, text_dim);
     }
 
     // Sleek custom anti-aliased pill buttons along bottom bar (replaces classic grey Win32 BUTTONs).
@@ -830,9 +1007,11 @@ pub fn render_history_window(
     range_secs: u64,
     dark: bool,
     hovered: Option<HistoryAction>,
+    hover_sample: Option<(usize, usize)>,
+    entries: Vec<HistoryEntry>,
+    now: u64,
 ) -> Pixmap {
-    let entries = load_history(range_secs);
-    render_history_with_entries(width, height, range_secs, dark, hovered, entries, now_unix())
+    render_history_with_hover(width, height, range_secs, dark, hovered, hover_sample, entries, now)
 }
 
 #[cfg(test)]
@@ -899,5 +1078,22 @@ mod tests {
 
         let chg = vec![mk(0, "2.4 GHz", 90, 0), mk(3600, "USB", 90, 1)];
         assert_eq!(transport_drain_summary(&chg).as_deref(), Some("Charging"));
+    }
+
+    #[test]
+    fn hover_age_and_hit_testing() {
+        assert_eq!(format_relative_age(1000, 1020), "Just now");
+        assert_eq!(format_relative_age(1000, 1600), "10m ago");
+        assert_eq!(format_relative_age(1000, 8200), "2h ago");
+        assert_eq!(format_relative_age(1000, 9100), "2h 15m ago");
+        assert_eq!(format_relative_age(1000, 91_000), "1d 1h ago");
+
+        let entries = vec![mk(0, "2.4 GHz", 100, 0), mk(86_400, "2.4 GHz", 90, 0)];
+        // Near left end of card 0 plot box (gx = 60, gy = 84) -> sample 0
+        assert_eq!(hit_history_sample(720, 480, 86_400, &entries, 86_400, 65.0, 120.0), Some((0, 0)));
+        // Near right end -> sample 1
+        assert_eq!(hit_history_sample(720, 480, 86_400, &entries, 86_400, 640.0, 120.0), Some((0, 1)));
+        // Outside plot area -> None
+        assert_eq!(hit_history_sample(720, 480, 86_400, &entries, 86_400, 10.0, 10.0), None);
     }
 }
