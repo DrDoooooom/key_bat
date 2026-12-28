@@ -9,7 +9,7 @@ Chronological summary of verified hardware findings, firmware patching, and arch
   2. **Keychron K8 Max** (ANSI RGB, USB `3434:0A80`, 2.4 GHz Link `3434:D030`, BLE `<redacted>`)
   3. **All connected Bluetooth devices** (audio earbuds/headphones, controllers, keyboards, mice)
 - **Installed toolchain:** `rustc 1.101.0`, `cargo 1.101.0` (`stable-x86_64-pc-windows-msvc`), VS 2022 Build Tools `17.14.47`, `C:\QMK_MSYS`, QMK Toolbox.
-- **Confirmed Keychron Launcher app:** `C:\Program Files\Google\Chrome\Application\chrome_proxy.exe --profile-directory="<profile>" --app-id=<app-id>`.
+- **Keychron Launcher app:** auto-detected via Start Menu `.lnk` shortcut (falls back to `https://launcher.keychron.com/`).
 
 ## Phase 1 — Live Hardware Protocol Verification (`probe/`)
 ### Keychron G6 HE (`0xFFC1:0x0001`, 64 B numbered reports; leading `0x00` fails with Win32 `87`)
