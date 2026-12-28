@@ -49,7 +49,7 @@
 
 | Metric | Measured Value |
 |---|---|
-| Release binary (w/ embedded multi-res `.ico`) | `~948 KB` (`970,240 B`) |
+| Release binary (w/ embedded multi-res `.ico`) | `~955 KB` (`977,920 B`, `v0.1.1`) |
 | Private RAM (cold / after opening History) | `3.70 MB` / `6.51 MB` (plateaued, `0.00 MB` drift) |
 | Idle CPU (11 s sample across 10 s poll) | `0.00%` (`CpuDelta = 0.0000 s`) |
 | Handle leak check (21 s, 2 poll cycles) | `227 → 227` (`0` leaked) |
@@ -93,15 +93,19 @@ Stock K8 Max firmware responds with `00 FF` (unhandled) to `0xA4`. This repo inc
 
 ---
 
-## Build, Test & Diagnostics
+## Download or Build, Test & Diagnostics
 
+### Prebuilt Binary (No Toolchain Needed)
+Download `key_bat.exe` (and `key_bat.exe.sha256`) from [GitHub Releases](https://github.com/DrDoooooom/key_bat/releases/latest) — built automatically via [`.github/workflows/build.yml`](.github/workflows/build.yml) on `windows-latest`.
+
+### Build From Source
 Requires Rust (`stable-x86_64-pc-windows-msvc`) and Visual Studio 2022 Build Tools (C++ workload + Windows SDK for `link.exe` / `rc.exe`).
 
 ```powershell
 # Build stripped release executable (embeds assets/key_bat.ico via build.rs)
 cargo build --release
 
-# Run unit tests (Keychron packet parsers, median3, CSV deadband, transport drain rates)
+# Run unit tests (Keychron parsers, config.ini, median3, deadband, hover hit-testing, backup merge)
 cargo test
 ```
 
