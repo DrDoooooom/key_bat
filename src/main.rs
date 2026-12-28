@@ -208,20 +208,26 @@ fn delete_backup_tray(hwnd: HWND) {
 }
 
 fn summary_tooltip(snap: &Snapshot) -> String {
-    let m = if snap.mouse.connected {
-        let prof = snap
-            .mouse
-            .profile
-            .map(|p| format!(" {}", p.name()))
-            .unwrap_or_default();
-        format!("G6: {}%{prof}", snap.mouse.battery.unwrap_or(0))
-    } else {
+    let m = if !snap.mouse.connected {
         "G6: Off".into()
-    };
-    let k = if snap.keyboard.connected {
-        format!("K8: {}%", snap.keyboard.battery.unwrap_or(0))
+    } else if snap.mouse.charging == model::ChargingState::Charging {
+        let prof = snap.mouse.profile.map(|p| format!(" {}", p.name())).unwrap_or_default();
+        format!("G6: CHG{prof}")
+    } else if snap.mouse.charging == model::ChargingState::Full {
+        let prof = snap.mouse.profile.map(|p| format!(" {}", p.name())).unwrap_or_default();
+        format!("G6: FULL{prof}")
     } else {
+        let prof = snap.mouse.profile.map(|p| format!(" {}", p.name())).unwrap_or_default();
+        format!("G6: {}%{prof}", snap.mouse.battery.unwrap_or(0))
+    };
+    let k = if !snap.keyboard.connected {
         "K8: Off".into()
+    } else if snap.keyboard.charging == model::ChargingState::Charging {
+        "K8: CHG".into()
+    } else if snap.keyboard.charging == model::ChargingState::Full {
+        "K8: FULL".into()
+    } else {
+        format!("K8: {}%", snap.keyboard.battery.unwrap_or(0))
     };
     format!("KeyBat · {k} · {m}")
 }
@@ -534,47 +540,45 @@ fn sync_backup_icon(hwnd: HWND, force_add: bool) {
 }
 
 fn format_menu_mouse(snap: &Snapshot) -> String {
-    if snap.mouse.connected {
-        let pct = snap
+    if !snap.mouse.connected {
+        return "G6 HE — Offline".to_string();
+    }
+    let prof = snap
+        .mouse
+        .profile
+        .map(|p| format!(" · {}", p.name()))
+        .unwrap_or_default();
+    let status = match snap.mouse.charging {
+        model::ChargingState::Charging => "Charging".to_string(),
+        model::ChargingState::Full => "Full".to_string(),
+        model::ChargingState::NotCharging => snap
             .mouse
             .battery
             .map(|p| format!("{p}%"))
-            .unwrap_or_else(|| "--".into());
-        let prof = snap
-            .mouse
-            .profile
-            .map(|p| format!(" · {}", p.name()))
-            .unwrap_or_default();
-        format!(
-            "G6 HE ({}) — {pct}{}{prof}",
-            snap.mouse.transport.label(),
-            snap.mouse.charging.label()
-        )
-    } else {
-        "G6 HE — Offline".to_string()
-    }
+            .unwrap_or_else(|| "--".into()),
+    };
+    format!("G6 HE ({}) — {status}{prof}", snap.mouse.transport.label())
 }
 
 fn format_menu_kb(snap: &Snapshot) -> String {
-    if snap.keyboard.connected {
-        let pct = snap
+    if !snap.keyboard.connected {
+        return "K8 Max — Offline".to_string();
+    }
+    let mv = snap
+        .keyboard
+        .voltage_mv
+        .map(|v| format!(" · {v} mV"))
+        .unwrap_or_default();
+    let status = match snap.keyboard.charging {
+        model::ChargingState::Charging => "Charging".to_string(),
+        model::ChargingState::Full => "Full".to_string(),
+        model::ChargingState::NotCharging => snap
             .keyboard
             .battery
             .map(|p| format!("{p}%"))
-            .unwrap_or_else(|| "--".into());
-        let mv = snap
-            .keyboard
-            .voltage_mv
-            .map(|v| format!(" · {v} mV"))
-            .unwrap_or_default();
-        format!(
-            "K8 Max ({}) — {pct}{}{mv}",
-            snap.keyboard.transport.label(),
-            snap.keyboard.charging.label()
-        )
-    } else {
-        "K8 Max — Offline".to_string()
-    }
+            .unwrap_or_else(|| "--".into()),
+    };
+    format!("K8 Max ({}) — {status}{mv}", snap.keyboard.transport.label())
 }
 
 fn refresh_open_menu_text() {
@@ -1160,17 +1164,30 @@ fn main() {
                     },
                 ],
             };
-            let r = render_taskbar_strip(&demo, 60, true);
-            let mut sheet = tiny_skia::Pixmap::new(r.pixmap.width() + 24, 76).unwrap();
+            let demo_chg = Snapshot {
+                keyboard: model::KeyboardState {
+                    connected: true,
+                    transport: model::Transport::Usb,
+                    battery: Some(100),
+                    voltage_mv: Some(4130),
+                    charging: model::ChargingState::Charging,
+                    unpatched_hid: false,
+                },
+                mouse: model::MouseState {
+                    connected: true,
+                    transport: model::Transport::Usb,
+                    battery: Some(93),
+                    charging: model::ChargingState::Full,
+                    profile: Some(model::MouseProfile::Ddm),
+                },
+                bt_others: vec![],
+            };
+            let r1 = render_taskbar_strip(&demo, 60, true);
+            let r2 = render_taskbar_strip(&demo_chg, 60, true);
+            let mut sheet = tiny_skia::Pixmap::new(r1.pixmap.width() + 24, 148).unwrap();
             sheet.fill(tiny_skia::Color::from_rgba8(0x1C, 0x1F, 0x26, 255));
-            sheet.draw_pixmap(
-                12,
-                8,
-                r.pixmap.as_ref(),
-                &tiny_skia::PixmapPaint::default(),
-                tiny_skia::Transform::identity(),
-                None,
-            );
+            sheet.draw_pixmap(12, 8, r1.pixmap.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+            sheet.draw_pixmap(12, 76, r2.pixmap.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
             let _ = sheet.save_png(p);
         }
         return;

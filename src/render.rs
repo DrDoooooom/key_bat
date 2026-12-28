@@ -440,7 +440,7 @@ fn draw_charging_bolt(pm: &mut Pixmap, cx: f32, cy: f32, s: f32) {
 }
 
 fn draw_text_centered(pm: &mut Pixmap, cx: f32, cy: f32, text: &str, px_size: f32, color: (u8, u8, u8)) {
-    let map = get_glyph_map(px_size, "0123456789%-");
+    let map = get_glyph_map(px_size, "0123456789%-CHGFUL");
     let glyphs: Vec<&(Metrics, Vec<u8>)> = text.chars().filter_map(|ch| map.get(&ch)).collect();
     if glyphs.is_empty() {
         return;
@@ -527,14 +527,16 @@ fn build_items(snap: &Snapshot) -> Vec<RenderItem> {
         "Keychron K8 Max — Offline".to_string()
     } else if snap.keyboard.unpatched_hid {
         format!("Keychron K8 Max ({}) — Battery N/A", snap.keyboard.transport.label())
+    } else if snap.keyboard.charging == ChargingState::Charging {
+        let mv = snap.keyboard.voltage_mv.map(|v| format!(" · {v} mV")).unwrap_or_default();
+        format!("Keychron K8 Max: Charging\n{}{mv}", snap.keyboard.transport.label())
+    } else if snap.keyboard.charging == ChargingState::Full {
+        let mv = snap.keyboard.voltage_mv.map(|v| format!(" · {v} mV")).unwrap_or_default();
+        format!("Keychron K8 Max: Full\n{}{mv}", snap.keyboard.transport.label())
     } else {
         let p = snap.keyboard.battery.map(|v| format!("{v}%")).unwrap_or_else(|| "--".into());
         let mv = snap.keyboard.voltage_mv.map(|v| format!(" · {v} mV")).unwrap_or_default();
-        format!(
-            "Keychron K8 Max: {p}{}\n{}{mv}",
-            snap.keyboard.charging.label(),
-            snap.keyboard.transport.label()
-        )
+        format!("Keychron K8 Max: {p}\n{}{mv}", snap.keyboard.transport.label())
     };
     items.push(RenderItem {
         glyph: DeviceGlyph::Keyboard,
@@ -549,14 +551,16 @@ fn build_items(snap: &Snapshot) -> Vec<RenderItem> {
     // Mouse (G6 HE) — slightly wider to let bare profile glyph sit cleanly on lower-right!
     let m_tip = if !snap.mouse.connected {
         "Keychron G6 HE — Offline".to_string()
+    } else if snap.mouse.charging == ChargingState::Charging {
+        let prof = snap.mouse.profile.map(|x| format!(" · {}", x.name())).unwrap_or_default();
+        format!("Keychron G6 HE: Charging\n{}{prof}", snap.mouse.transport.label())
+    } else if snap.mouse.charging == ChargingState::Full {
+        let prof = snap.mouse.profile.map(|x| format!(" · {}", x.name())).unwrap_or_default();
+        format!("Keychron G6 HE: Full\n{}{prof}", snap.mouse.transport.label())
     } else {
         let p = snap.mouse.battery.map(|v| format!("{v}%")).unwrap_or_else(|| "--".into());
         let prof = snap.mouse.profile.map(|x| format!(" · {}", x.name())).unwrap_or_default();
-        format!(
-            "Keychron G6 HE: {p}{}\n{}{prof}",
-            snap.mouse.charging.label(),
-            snap.mouse.transport.label()
-        )
+        format!("Keychron G6 HE: {p}\n{}{prof}", snap.mouse.transport.label())
     };
     items.push(RenderItem {
         glyph: DeviceGlyph::Mouse,
@@ -680,7 +684,7 @@ pub fn render_taskbar_strip(snap: &Snapshot, taskbar_h: u32, dark_theme: bool) -
             draw_charging_bolt(&mut pm, cur_x + 5.2 * s, 9.5 * s, 0.72 * s);
         }
 
-        // Rounded battery percentage pill underneath — matches user's diagram 1:1.
+        // Rounded battery / charging pill underneath (no misleading % while charging!).
         let pill_w = slot_w - 4.0 * s;
         let pill_x = cur_x + 2.0 * s;
         if let Some(pill) = build_round_rect(pill_x, pill_y, pill_w, pill_h, 4.4 * s) {
@@ -699,12 +703,21 @@ pub fn render_taskbar_strip(snap: &Snapshot, taskbar_h: u32, dark_theme: bool) -
             pm.stroke_path(&pill, &paint_solid(border), &st, Transform::identity(), None);
         }
 
-        let label = match item.battery {
-            Some(p) => format!("{p}%"),
-            None => "--".to_string(),
+        let label = match item.charging {
+            ChargingState::Charging if item.connected => "CHG".to_string(),
+            ChargingState::Full if item.connected => "FULL".to_string(),
+            _ => match item.battery {
+                Some(p) => format!("{p}%"),
+                None => "--".to_string(),
+            },
         };
         let txt_rgb = pct_text_color(item.battery, item.charging, item.connected, dark_theme);
-        draw_text_centered(&mut pm, cx, pill_y + pill_h * 0.5 - 0.3 * s, &label, font_px, txt_rgb);
+        let text_px = if item.charging.is_powered() && item.connected {
+            8.8 * s
+        } else {
+            font_px
+        };
+        draw_text_centered(&mut pm, cx, pill_y + pill_h * 0.5 - 0.3 * s, &label, text_px, txt_rgb);
 
         slots.push(SlotHitbox {
             x0: cur_x.floor() as i32,

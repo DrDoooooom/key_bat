@@ -49,6 +49,7 @@ const FLUSH_INTERVAL_SECS: u64 = 300;      // Batch disk flushes to at most ever
 #[derive(Default)]
 pub struct HistoryLogger {
     last_written: HashMap<String, LastSample>,
+    last_unplugged_pct: HashMap<String, u8>,
     pending_rows: Vec<String>,
     last_flush_ts: u64,
 }
@@ -61,11 +62,20 @@ impl HistoryLogger {
         }
 
         if snap.keyboard.connected && !snap.keyboard.unpatched_hid {
-            if let Some(pct) = snap.keyboard.battery {
+            if let Some(raw_pct) = snap.keyboard.battery {
                 let ch = match snap.keyboard.charging {
-                    ChargingState::NotCharging => 0,
+                    ChargingState::NotCharging => {
+                        self.last_unplugged_pct.insert("K8 Max".into(), raw_pct);
+                        0
+                    }
                     ChargingState::Charging => 1,
                     ChargingState::Full => 2,
+                };
+                // Avoid fake voltage-inflation 100% spikes while USB charging; use last unplugged %.
+                let pct = if ch == 1 {
+                    *self.last_unplugged_pct.get("K8 Max").unwrap_or(&raw_pct)
+                } else {
+                    raw_pct
                 };
                 let tr = snap.keyboard.transport.label();
                 if self.should_record(ts, "K8 Max", pct, ch, tr, "") {
@@ -81,11 +91,19 @@ impl HistoryLogger {
         }
 
         if snap.mouse.connected {
-            if let Some(pct) = snap.mouse.battery {
+            if let Some(raw_pct) = snap.mouse.battery {
                 let ch = match snap.mouse.charging {
-                    ChargingState::NotCharging => 0,
+                    ChargingState::NotCharging => {
+                        self.last_unplugged_pct.insert("G6 HE".into(), raw_pct);
+                        0
+                    }
                     ChargingState::Charging => 1,
                     ChargingState::Full => 2,
+                };
+                let pct = if ch == 1 {
+                    *self.last_unplugged_pct.get("G6 HE").unwrap_or(&raw_pct)
+                } else {
+                    raw_pct
                 };
                 let tr = snap.mouse.transport.label();
                 let prof = snap.mouse.profile.map(|p| p.name()).unwrap_or_default();
@@ -456,7 +474,15 @@ pub fn render_history_with_entries(
 
         // Card header: colored status dot + title + live values
         draw_dot(&mut pm, pad + 16.0, y + 18.0, 4.0, base_accent);
-        let title = if let Some(mv) = last.mv {
+        let title = if last.charging == 1 {
+            if is_g6 && !last.profile.is_empty() {
+                format!("{name}   Charging  ·  {}  ·  {}", last.transport, last.profile)
+            } else {
+                format!("{name}   Charging  ·  {}", last.transport)
+            }
+        } else if last.charging == 2 {
+            format!("{name}   Full  ·  {}", last.transport)
+        } else if let Some(mv) = last.mv {
             format!("{name}   {}%  ·  {}  ·  {mv} mV", last.pct, last.transport)
         } else if is_g6 && !last.profile.is_empty() {
             format!("{name}   {}%  ·  {}  ·  {}", last.pct, last.transport, last.profile)
