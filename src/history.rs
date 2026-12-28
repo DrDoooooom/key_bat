@@ -344,6 +344,77 @@ fn profile_color(profile: &str) -> Color {
     }
 }
 
+fn short_transport(tr: &str) -> &'static str {
+    let t = tr.to_ascii_lowercase();
+    if t.contains("2.4") {
+        "2.4G"
+    } else if t.contains("blue") || t == "bt" {
+        "BT"
+    } else if t.contains("usb") {
+        "USB"
+    } else {
+        "?"
+    }
+}
+
+fn transport_color(tr: &str, base: Color) -> Color {
+    match short_transport(tr) {
+        "BT" => c_rgba(0x38, 0xBD, 0xF8, 255),   // crisp sky-cyan for Bluetooth
+        "2.4G" => base,                           // device accent for 2.4 GHz
+        "USB" => c_rgba(0x3D, 0xE6, 0x9A, 255),  // mint for USB
+        _ => base,
+    }
+}
+
+/// Computes per-transport discharging drain rates (%/h) from contiguous same-transport spans.
+fn transport_drain_summary(entries: &[HistoryEntry]) -> Option<String> {
+    if entries.len() < 2 {
+        return None;
+    }
+    let last = entries.last()?;
+    if last.charging != 0 {
+        return Some("Charging".to_string());
+    }
+    let mut totals: HashMap<&'static str, (f32, f32)> = HashMap::new(); // (dp, dt_h)
+    for win in entries.windows(2) {
+        let a = &win[0];
+        let b = &win[1];
+        if a.charging != 0 || b.charging != 0 {
+            continue;
+        }
+        let tr_a = short_transport(&a.transport);
+        let tr_b = short_transport(&b.transport);
+        if tr_a != tr_b || tr_a == "USB" || tr_a == "?" {
+            continue;
+        }
+        let dt_h = b.ts.saturating_sub(a.ts) as f32 / 3600.0;
+        let dp = a.pct as f32 - b.pct as f32;
+        if dt_h >= 0.05 && dp >= 0.0 {
+            let e = totals.entry(tr_a).or_insert((0.0, 0.0));
+            e.0 += dp;
+            e.1 += dt_h;
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for tr in ["2.4G", "BT"] {
+        if let Some(&(dp, dt_h)) = totals.get(tr) {
+            if dt_h >= 0.25 && dp >= 0.5 {
+                let rate = dp / dt_h;
+                if rate > 0.05 && rate < 40.0 {
+                    let hrs = last.pct as f32 / rate;
+                    parts.push(format!("{tr}: {rate:.1}%/h (~{hrs:.0}h)"));
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        estimate_drain(entries)
+    } else {
+        Some(parts.join("  ·  "))
+    }
+}
+
 fn estimate_drain(entries: &[HistoryEntry]) -> Option<String> {
     if entries.len() < 2 {
         return None;
@@ -543,10 +614,8 @@ pub fn render_history_with_entries(
         };
         draw_text_at(&mut pm, pad + 28.0, y + 9.5, &title, 13.0, text_main);
 
-        if let Some(est) = estimate_drain(list) {
-            draw_text_at(&mut pm, w - pad - 134.0, y + 10.5, &est, 11.2, text_dim);
-        } else if is_g6 {
-            // Compact inline legend showing all 4 profile colors right on the G6 HE card!
+        if is_g6 {
+            // Keep compact 4-profile color legend right-aligned on the G6 HE header.
             let legend = [
                 ("DDM", c_rgba(0x98, 0x4D, 0xFF, 255), 210.0),
                 ("Tac", c_rgba(0xFF, 0xD1, 0x2E, 255), 160.0),
@@ -558,30 +627,16 @@ pub fn render_history_with_entries(
                 draw_dot(&mut pm, lx, y + 17.5, 3.2, col);
                 draw_text_at(&mut pm, lx + 7.0, y + 11.0, lbl, 10.5, text_dim);
             }
+        } else if let Some(est) = transport_drain_summary(list) {
+            let ew = measure_text_width(&est, 11.0);
+            draw_text_at(&mut pm, w - pad - 14.0 - ew, y + 11.0, &est, 11.0, text_dim);
         }
 
-        // If G6 HE ALSO has drain estimate, put the compact profile legend along the top-middle? Keep tidy!
-        if is_g6 && estimate_drain(list).is_some() {
-            let legend = [
-                ("DDM", c_rgba(0x98, 0x4D, 0xFF, 255), 220.0),
-                ("Tac", c_rgba(0xFF, 0xD1, 0x2E, 255), 178.0),
-                ("Hero", c_rgba(0xF5, 0x42, 0x42, 255), 138.0),
-                ("Melee", c_rgba(0x0D, 0x99, 0xFF, 255), 92.0),
-            ];
-            for (lbl, col, right_off) in legend {
-                let lx = w - pad - right_off - 115.0;
-                if lx > pad + 210.0 {
-                    draw_dot(&mut pm, lx, y + 17.5, 2.8, col);
-                    draw_text_at(&mut pm, lx + 6.0, y + 11.0, lbl, 10.0, text_dim);
-                }
-            }
-        }
-
-        // Chart plot box with bottom room for X-axis labels.
+        // Chart plot box with bottom room for X-axis labels + drain summary row.
         let gx = pad + 40.0;
-        let gy = y + 32.0;
+        let gy = y + 34.0;
         let gw = (w - pad * 2.0 - 54.0).max(80.0);
-        let gh = (card_h - 56.0).max(32.0);
+        let gh = (card_h - 60.0).max(32.0);
 
         // Horizontal gridlines: 100%, 50%, 0%
         for (pct_lvl, lbl) in [(100.0, "100"), (50.0, "50"), (0.0, "0")] {
@@ -596,7 +651,7 @@ pub fn render_history_with_entries(
             draw_text_at(&mut pm, pad + 11.0, ly - 6.0, lbl, 10.0, text_dim);
         }
 
-        // X-axis labels
+        // X-axis labels + per-transport drain summary centered between -12h and Now for G6 HE.
         let (t_left, t_mid) = if range_secs <= 86_400 {
             ("-24h", "-12h")
         } else {
@@ -606,31 +661,43 @@ pub fn render_history_with_entries(
         draw_text_at(&mut pm, gx, axis_y, t_left, 10.0, text_dim);
         draw_text_at(&mut pm, gx + gw * 0.5 - 12.0, axis_y, t_mid, 10.0, text_dim);
         draw_text_at(&mut pm, gx + gw - 22.0, axis_y, "Now", 10.0, text_dim);
+        if is_g6 {
+            if let Some(est) = transport_drain_summary(list) {
+                let ew = measure_text_width(&est, 9.8);
+                let ex = gx + gw * 0.75 - ew * 0.5;
+                if ex > gx + gw * 0.5 + 24.0 && ex + ew < gx + gw - 28.0 {
+                    draw_text_at(&mut pm, ex, axis_y, &est, 9.8, text_dim);
+                } else {
+                    draw_text_at(&mut pm, gx + 42.0, axis_y, &est, 9.8, text_dim);
+                }
+            }
+        }
 
-        // Plot points
+        // Plot points (carrying short transport tag for span pills!).
         let span = (range_secs as f32).max(1.0);
-        let pts: Vec<(f32, f32, u8, Color)> = list
+        let pts: Vec<(f32, f32, u8, Color, &'static str)> = list
             .iter()
             .map(|e| {
                 let tx = ((e.ts.saturating_sub(t_min)) as f32 / span).clamp(0.0, 1.0);
                 let px = gx + tx * gw;
                 let py = gy + gh * (1.0 - e.pct as f32 / 100.0);
+                let tr_tag = if e.charging != 0 { "USB" } else { short_transport(&e.transport) };
                 let col = if e.charging != 0 {
                     c_rgba(0x3D, 0xE6, 0x9A, 255)
                 } else if is_g6 && !e.profile.is_empty() {
                     profile_color(&e.profile)
                 } else {
-                    device_accent(name)
+                    transport_color(&e.transport, device_accent(name))
                 };
-                (px, py, e.charging, col)
+                (px, py, e.charging, col, tr_tag)
             })
             .collect();
 
         if pts.len() >= 2 {
-            // Soft area fill per segment so G6 HE shows subtle profile-colored bands underneath the line!
+            // Soft area fill per segment.
             for win in pts.windows(2) {
-                let (x0, y0, _, col0) = win[0];
-                let (x1, y1, _, _) = win[1];
+                let (x0, y0, _, col0, _) = win[0];
+                let (x1, y1, _, _, _) = win[1];
                 let mut area = PathBuilder::new();
                 area.move_to(x0, gy + gh);
                 area.line_to(x0, y0);
@@ -644,10 +711,10 @@ pub fn render_history_with_entries(
                 }
             }
 
-            // Crisp line segments colored by active profile (or mint when charging).
+            // Crisp line segments colored by active profile (G6 HE) or transport (K8 Max / others).
             for win in pts.windows(2) {
-                let (x0, y0, ch0, col0) = win[0];
-                let (x1, y1, _ch1, _) = win[1];
+                let (x0, y0, ch0, col0, _) = win[0];
+                let (x1, y1, _ch1, _, _) = win[1];
                 let mut pb = PathBuilder::new();
                 pb.move_to(x0, y0);
                 pb.line_to(x1, y1);
@@ -667,15 +734,47 @@ pub fn render_history_with_entries(
                 }
             }
 
-            // Small transition dots where profile/charging switches on G6 HE.
+            // Contiguous transport span pills inside plot (e.g. `2.4G`, `BT`, `USB`) when wide enough.
+            let mut i = 0usize;
+            while i < pts.len() - 1 {
+                let tag = pts[i].4;
+                let mut j = i + 1;
+                while j < pts.len() - 1 && pts[j].4 == tag {
+                    j += 1;
+                }
+                let x_start = pts[i].0;
+                let x_end = pts[j].0;
+                let span_w = x_end - x_start;
+                if span_w >= 34.0 && tag != "?" {
+                    let tw = measure_text_width(tag, 9.2);
+                    let pw = tw + 10.0;
+                    let ph = 13.5;
+                    let px = x_start + (span_w - pw) * 0.5;
+                    let py = gy + gh - ph - 3.0;
+                    if let Some(pill) = rr_path(px, py, pw, ph, 4.0) {
+                        let pf = if dark { c_rgba(0x13, 0x17, 0x20, 210) } else { c_rgba(0xFF, 0xFF, 0xFF, 220) };
+                        let pb_col = match tag {
+                            "BT" => c_rgba(0x38, 0xBD, 0xF8, 190),
+                            "USB" => c_rgba(0x3D, 0xE6, 0x9A, 190),
+                            _ => border,
+                        };
+                        pm.fill_path(&pill, &paint_solid(pf), FillRule::Winding, Transform::identity(), None);
+                        let st = Stroke { width: 0.9, ..Stroke::default() };
+                        pm.stroke_path(&pill, &paint_solid(pb_col), &st, Transform::identity(), None);
+                        draw_text_at(&mut pm, px + 5.0, py + 1.8, tag, 9.2, text_dim);
+                    }
+                }
+                i = j;
+            }
+
             if is_g6 {
-                for &(px, py, _, col) in &pts {
+                for &(px, py, _, col, _) in &pts {
                     draw_dot(&mut pm, px, py, 2.5, col);
                 }
             }
         }
 
-        if let Some(&(lx, ly, _, lcol)) = pts.last() {
+        if let Some(&(lx, ly, _, lcol, _)) = pts.last() {
             draw_dot(&mut pm, lx, ly, 4.2, card_bg);
             draw_dot(&mut pm, lx, ly, 3.2, lcol);
         }

@@ -1268,17 +1268,18 @@ fn main() {
         if let Some(p) = args.get(1) {
             let now = 1_800_000_000u64;
             let entries = vec![
-                history::HistoryEntry { ts: now - 72_000, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 100, charging: 0, mv: Some(4150), profile: "".into() },
-                history::HistoryEntry { ts: now - 54_000, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 96, charging: 0, mv: Some(4080), profile: "".into() },
-                history::HistoryEntry { ts: now - 30_000, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 91, charging: 0, mv: Some(4010), profile: "".into() },
-                history::HistoryEntry { ts: now - 10_000, device: "K8 Max".into(), transport: "USB".into(), pct: 98, charging: 1, mv: Some(4130), profile: "".into() },
+                history::HistoryEntry { ts: now - 76_000, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 100, charging: 0, mv: Some(4150), profile: "".into() },
+                history::HistoryEntry { ts: now - 54_000, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 91, charging: 0, mv: Some(4030), profile: "".into() },
+                history::HistoryEntry { ts: now - 53_000, device: "K8 Max".into(), transport: "Bluetooth".into(), pct: 91, charging: 0, mv: None, profile: "".into() },
+                history::HistoryEntry { ts: now - 26_000, device: "K8 Max".into(), transport: "Bluetooth".into(), pct: 87, charging: 0, mv: None, profile: "".into() },
+                history::HistoryEntry { ts: now - 14_000, device: "K8 Max".into(), transport: "USB".into(), pct: 87, charging: 1, mv: Some(4130), profile: "".into() },
                 history::HistoryEntry { ts: now, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 94, charging: 0, mv: Some(4057), profile: "".into() },
-                history::HistoryEntry { ts: now - 75_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 100, charging: 0, mv: None, profile: "DDM".into() },
-                history::HistoryEntry { ts: now - 58_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 95, charging: 0, mv: None, profile: "Tac Shooters".into() },
-                history::HistoryEntry { ts: now - 40_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 84, charging: 0, mv: None, profile: "Hero Shooters".into() },
-                history::HistoryEntry { ts: now - 22_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 74, charging: 0, mv: None, profile: "Melee/Souls Like".into() },
-                history::HistoryEntry { ts: now - 10_000, device: "G6 HE".into(), transport: "USB".into(), pct: 93, charging: 1, mv: None, profile: "DDM".into() },
-                history::HistoryEntry { ts: now, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 93, charging: 0, mv: None, profile: "DDM".into() },
+                history::HistoryEntry { ts: now - 76_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 100, charging: 0, mv: None, profile: "DDM".into() },
+                history::HistoryEntry { ts: now - 60_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 94, charging: 0, mv: None, profile: "Tac Shooters".into() },
+                history::HistoryEntry { ts: now - 42_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 82, charging: 0, mv: None, profile: "Hero Shooters".into() },
+                history::HistoryEntry { ts: now - 24_000, device: "G6 HE".into(), transport: "Bluetooth".into(), pct: 76, charging: 0, mv: None, profile: "Melee/Souls Like".into() },
+                history::HistoryEntry { ts: now - 10_000, device: "G6 HE".into(), transport: "Bluetooth".into(), pct: 72, charging: 0, mv: None, profile: "DDM".into() },
+                history::HistoryEntry { ts: now, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 70, charging: 0, mv: None, profile: "DDM".into() },
                 history::HistoryEntry { ts: now - 40_000, device: "Sony WH-CH520".into(), transport: "Bluetooth".into(), pct: 85, charging: 0, mv: None, profile: "".into() },
                 history::HistoryEntry { ts: now, device: "Sony WH-CH520".into(), transport: "Bluetooth".into(), pct: 80, charging: 0, mv: None, profile: "".into() },
             ];
