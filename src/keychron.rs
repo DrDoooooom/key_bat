@@ -6,6 +6,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{
@@ -284,7 +285,12 @@ fn worker_loop<F>(
     let mut history_logger = HistoryLogger::default();
     let mut last_profile: Option<MouseProfile> = None;
     let mut last_mouse_batt: Option<u8> = None;
+    let mut last_mouse_state: Option<MouseState> = None;
+    let mut last_mouse_seen: Option<Instant> = None;
     let mut last_kb_batt: Option<u8> = None;
+    let mut last_kb_state: Option<KeyboardState> = None;
+    let mut last_kb_seen: Option<Instant> = None;
+    let grace = Duration::from_secs(5);
     let mut read_buf = [0u8; 64];
     let mut read_ov: OVERLAPPED = unsafe { zeroed() };
     let mut read_pending = false;
@@ -417,7 +423,7 @@ fn worker_loop<F>(
                     q[0] = 0xB5;
                     q[1] = 0x03;
                     if overlapped_write(g6.handle.0, io_ev, &q, 150) {
-                        for _ in 0..2 {
+                        for _ in 0..3 {
                             match overlapped_read(g6.handle.0, io_ev, 64, 180) {
                                 Ok(Some(r)) => {
                                     if let Some(p) = parse_b6_e5(&r) {
@@ -440,7 +446,7 @@ fn worker_loop<F>(
                     q[0] = 0xB3;
                     q[1] = 0x06;
                     if overlapped_write(g6.handle.0, io_ev, &q, 200) {
-                        for _ in 0..2 {
+                        for _ in 0..3 {
                             match overlapped_read(g6.handle.0, io_ev, 64, 280) {
                                 Ok(Some(r)) => {
                                     if let Some(p) = parse_b6_e5(&r) {
@@ -470,18 +476,26 @@ fn worker_loop<F>(
                 }
             }
 
-            if !hid_online {
-                if let Some(bt) = bt_g6 {
-                    if let Some(pct) = bt.battery {
-                        last_mouse_batt = Some(pct);
-                    }
-                    mouse = MouseState {
-                        connected: true,
-                        transport: Transport::Bluetooth,
-                        battery: bt.battery.or(last_mouse_batt),
-                        charging: ChargingState::NotCharging,
-                        profile: last_profile,
-                    };
+            if hid_online {
+                last_mouse_seen = Some(Instant::now());
+                last_mouse_state = Some(mouse.clone());
+            } else if let Some(bt) = bt_g6 {
+                if let Some(pct) = bt.battery {
+                    last_mouse_batt = Some(pct);
+                }
+                mouse = MouseState {
+                    connected: true,
+                    transport: Transport::Bluetooth,
+                    battery: bt.battery.or(last_mouse_batt),
+                    charging: ChargingState::NotCharging,
+                    profile: last_profile,
+                };
+                last_mouse_seen = Some(Instant::now());
+                last_mouse_state = Some(mouse.clone());
+            } else if let (Some(seen), Some(prev)) = (last_mouse_seen, last_mouse_state.as_ref()) {
+                // Keep last-known online state briefly during 2.4 GHz <-> BT handoff to prevent grey-out flicker.
+                if seen.elapsed() < grace {
+                    mouse = prev.clone();
                 }
             }
 
@@ -490,18 +504,36 @@ fn worker_loop<F>(
                 if kb.battery.is_some() {
                     last_kb_batt = kb.battery;
                 }
+                last_kb_seen = Some(Instant::now());
+                last_kb_state = Some(kb.clone());
                 kb
             } else if let Some(bt) = bt_k8 {
                 if bt.battery.is_some() {
                     last_kb_batt = bt.battery;
                 }
-                KeyboardState {
+                let kb = KeyboardState {
                     connected: true,
                     transport: Transport::Bluetooth,
                     battery: bt.battery.or(last_kb_batt),
                     voltage_mv: None,
                     charging: ChargingState::NotCharging,
                     unpatched_hid: false,
+                };
+                last_kb_seen = Some(Instant::now());
+                last_kb_state = Some(kb.clone());
+                kb
+            } else if let (Some(seen), Some(prev)) = (last_kb_seen, last_kb_state.as_ref()) {
+                if seen.elapsed() < grace {
+                    prev.clone()
+                } else {
+                    KeyboardState {
+                        connected: false,
+                        transport: Transport::None,
+                        battery: last_kb_batt,
+                        voltage_mv: None,
+                        charging: ChargingState::NotCharging,
+                        unpatched_hid: false,
+                    }
                 }
             } else {
                 KeyboardState {
