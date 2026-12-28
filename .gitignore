@@ -1,0 +1,8 @@
+/target/
+/probe/target/
+/qmk_keychron/
+*.json
+*.log
+*.png.tmp
+Thumbs.db
+desktop.ini
