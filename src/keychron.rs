@@ -103,70 +103,84 @@ fn parse_k8_a4(pkt: &[u8]) -> Option<(u8, u16, ChargingState, Transport)> {
     Some((pct, mv, charging, transport))
 }
 
-fn query_k8_hid(entries: &[HidDeviceInfo], ev: HANDLE) -> Option<KeyboardState> {
+struct ActiveK8 {
+    handle: OwnedHandle,
+    path: String,
+    pid: u16,
+    in_len: usize,
+    out_len: usize,
+}
+
+fn find_k8_hid(entries: &[HidDeviceInfo]) -> Option<&HidDeviceInfo> {
     // Prefer wired USB (3434:0A80) over 2.4 GHz (3434:D030).
-    let target = entries
+    entries
         .iter()
         .find(|e| e.pid == K8_MAX_WIRED_PID && e.usage_page == 0xFF60 && e.out_len > 0 && e.in_len > 0)
         .or_else(|| {
             entries
                 .iter()
                 .find(|e| e.pid == K8_MAX_DONGLE_PID && e.usage_page == 0xFF60 && e.out_len > 0 && e.in_len > 0)
-        })?;
+        })
+}
 
-    let h = open_hid(&target.path, GENERIC_READ | GENERIC_WRITE, true)?;
-    let mut pkt = vec![0u8; target.out_len as usize];
-    if pkt.len() < 2 {
-        return None;
+fn query_k8_open(k8: &ActiveK8, ev: HANDLE) -> Result<Option<KeyboardState>, ()> {
+    if k8.out_len < 2 || k8.in_len == 0 {
+        return Err(());
     }
+    // Drain any stale queued RX reply (verified in live probe poll [5]!) before writing 0xA4.
+    let _ = overlapped_read(k8.handle.0, ev, k8.in_len, 5);
+
+    let mut pkt = vec![0u8; k8.out_len];
     pkt[0] = 0x00;
     pkt[1] = 0xA4;
 
-    // Retry once with short timeouts so switching 2.4 GHz -> BT feels instant (<1.2s worst case).
     for _attempt in 0..2 {
-        if !overlapped_write(h.0, ev, &pkt, 250) {
-            break;
+        if !overlapped_write(k8.handle.0, ev, &pkt, 250) {
+            return Err(());
         }
-        match overlapped_read(h.0, ev, target.in_len as usize, 400) {
-            Ok(Some(r)) => {
-                if let Some((pct, mv, charging, tr)) = parse_k8_a4(&r) {
-                    let transport = if tr == Transport::None {
-                        if target.pid == K8_MAX_WIRED_PID {
-                            Transport::Usb
+        for _ in 0..2 {
+            match overlapped_read(k8.handle.0, ev, k8.in_len, 550) {
+                Ok(Some(r)) => {
+                    if let Some((pct, mv, charging, tr)) = parse_k8_a4(&r) {
+                        let transport = if tr == Transport::None {
+                            if k8.pid == K8_MAX_WIRED_PID {
+                                Transport::Usb
+                            } else {
+                                Transport::Wireless24g
+                            }
                         } else {
-                            Transport::Wireless24g
-                        }
-                    } else {
-                        tr
-                    };
-                    return Some(KeyboardState {
-                        connected: true,
-                        transport,
-                        battery: Some(pct),
-                        voltage_mv: if (2500..=5000).contains(&mv) { Some(mv) } else { None },
-                        charging,
-                        unpatched_hid: false,
-                    });
-                } else if r.len() >= 2 && r[0] == 0x00 && r[1] == 0xFF {
-                    return Some(KeyboardState {
-                        connected: true,
-                        transport: if target.pid == K8_MAX_WIRED_PID {
-                            Transport::Usb
-                        } else {
-                            Transport::Wireless24g
-                        },
-                        battery: None,
-                        voltage_mv: None,
-                        charging: ChargingState::NotCharging,
-                        unpatched_hid: true,
-                    });
+                            tr
+                        };
+                        return Ok(Some(KeyboardState {
+                            connected: true,
+                            transport,
+                            battery: Some(pct),
+                            voltage_mv: if (2500..=5000).contains(&mv) { Some(mv) } else { None },
+                            charging,
+                            unpatched_hid: false,
+                        }));
+                    } else if r.len() >= 2 && r[0] == 0x00 && r[1] == 0xFF {
+                        return Ok(Some(KeyboardState {
+                            connected: true,
+                            transport: if k8.pid == K8_MAX_WIRED_PID {
+                                Transport::Usb
+                            } else {
+                                Transport::Wireless24g
+                            },
+                            battery: None,
+                            voltage_mv: None,
+                            charging: ChargingState::NotCharging,
+                            unpatched_hid: true,
+                        }));
+                    }
+                    // Otherwise stale echo (e.g. 0x01 VIA), loop to read next packet.
                 }
+                Ok(None) => break,
+                Err(_) => return Err(()),
             }
-            Ok(None) => continue,
-            Err(_) => break,
         }
     }
-    None
+    Ok(None)
 }
 
 fn find_g6_hid(entries: &[HidDeviceInfo]) -> Option<&HidDeviceInfo> {
@@ -185,6 +199,7 @@ pub struct Worker {
     stop_event: HANDLE,
     poll_event: HANDLE,
     stopped: Arc<AtomicBool>,
+    need_rescan: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -198,9 +213,11 @@ impl Worker {
         let stop_event = unsafe { CreateEventW(null(), 1, 0, null()) };
         let poll_event = unsafe { CreateEventW(null(), 0, 1, null()) }; // auto-reset, initially signaled
         let stopped = Arc::new(AtomicBool::new(false));
+        let need_rescan = Arc::new(AtomicBool::new(true));
         let stop_raw = stop_event as usize;
         let poll_raw = poll_event as usize;
         let stopped_c = Arc::clone(&stopped);
+        let rescan_c = Arc::clone(&need_rescan);
 
         let handle = thread::Builder::new()
             .name("key_bat_worker".to_string())
@@ -209,7 +226,7 @@ impl Worker {
                 let poll_ev = poll_raw as HANDLE;
                 let io_ev = unsafe { CreateEventW(null(), 1, 0, null()) };
                 let read_ev = unsafe { CreateEventW(null(), 1, 0, null()) };
-                worker_loop(stop_ev, poll_ev, io_ev, read_ev, stopped_c, snapshot, on_update);
+                worker_loop(stop_ev, poll_ev, io_ev, read_ev, stopped_c, rescan_c, snapshot, on_update);
                 unsafe {
                     CloseHandle(read_ev);
                     CloseHandle(io_ev);
@@ -221,11 +238,15 @@ impl Worker {
             stop_event,
             poll_event,
             stopped,
+            need_rescan,
             handle: Some(handle),
         }
     }
 
-    pub fn trigger_poll(&self) {
+    pub fn trigger_poll(&self, force_rescan: bool) {
+        if force_rescan {
+            self.need_rescan.store(true, Ordering::SeqCst);
+        }
         unsafe { SetEvent(self.poll_event) };
     }
 }
@@ -276,21 +297,24 @@ fn worker_loop<F>(
     io_ev: HANDLE,
     read_ev: HANDLE,
     stopped: Arc<AtomicBool>,
+    need_rescan: Arc<AtomicBool>,
     snapshot: Arc<Mutex<Snapshot>>,
     on_update: F,
 ) where
     F: Fn(),
 {
     let mut active_g6: Option<ActiveG6> = None;
+    let mut active_k8: Option<ActiveK8> = None;
     let mut history_logger = HistoryLogger::default();
     let mut last_profile: Option<MouseProfile> = None;
     let mut last_mouse_batt: Option<u8> = None;
     let mut last_mouse_state: Option<MouseState> = None;
-    let mut last_mouse_seen: Option<Instant> = None;
+    let mut g6_misses: u32 = 0;
     let mut last_kb_batt: Option<u8> = None;
     let mut last_kb_state: Option<KeyboardState> = None;
-    let mut last_kb_seen: Option<Instant> = None;
-    let grace = Duration::from_secs(5);
+    let mut kb_misses: u32 = 0;
+    let mut last_bt_scan = Instant::now() - Duration::from_secs(60);
+    let mut bt_cache: Vec<ConnectedBtDevice> = Vec::new();
     let mut read_buf = [0u8; 64];
     let mut read_ov: OVERLAPPED = unsafe { zeroed() };
     let mut read_pending = false;
@@ -372,7 +396,7 @@ fn worker_loop<F>(
             continue;
         }
 
-        // Poll event signaled (startup, 45 s timer, WM_DEVICECHANGE, WM_POWERBROADCAST, Refresh Now).
+        // Poll event signaled (startup, 10 s timer, WM_DEVICECHANGE, WM_POWERBROADCAST, Refresh Now).
         if wait_result == WAIT_OBJECT_1 {
             if read_pending {
                 if let Some(ref g6) = active_g6 {
@@ -381,30 +405,59 @@ fn worker_loop<F>(
                 read_pending = false;
             }
 
-            let hid_entries = enumerate_hid_by_vid(KEYCHRON_VID);
-            let bt_all = scan_connected_bt_devices();
+            let forced = need_rescan.swap(false, Ordering::SeqCst);
 
-            let bt_g6 = bt_all.iter().find(|d| is_g6_he_bt(d));
-            let bt_k8 = bt_all.iter().find(|d| is_k8_max_bt(d));
+            // Only run expensive SetupDi HID enumeration when forced or a handle is missing.
+            if forced || active_g6.is_none() || active_k8.is_none() {
+                let hid_entries = enumerate_hid_by_vid(KEYCHRON_VID);
 
-            // Reconcile G6 HE handle with preferred transport (USB > 2.4 GHz).
-            let desired_g6 = find_g6_hid(&hid_entries);
-            let need_reopen = match (&active_g6, desired_g6) {
-                (Some(cur), Some(des)) => cur.path != des.path,
-                (None, Some(_)) => true,
-                _ => false,
-            };
-            if desired_g6.is_none() {
-                active_g6 = None;
-            } else if need_reopen {
-                active_g6 = desired_g6.and_then(|d| {
-                    open_hid(&d.path, GENERIC_READ | GENERIC_WRITE, true).map(|h| ActiveG6 {
-                        handle: h,
-                        path: d.path.clone(),
-                        pid: d.pid,
-                    })
-                });
+                let desired_g6 = find_g6_hid(&hid_entries);
+                let g6_reopen = match (&active_g6, desired_g6) {
+                    (Some(cur), Some(des)) => cur.path != des.path,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if desired_g6.is_none() {
+                    active_g6 = None;
+                } else if g6_reopen {
+                    active_g6 = desired_g6.and_then(|d| {
+                        open_hid(&d.path, GENERIC_READ | GENERIC_WRITE, true).map(|h| ActiveG6 {
+                            handle: h,
+                            path: d.path.clone(),
+                            pid: d.pid,
+                        })
+                    });
+                }
+
+                let desired_k8 = find_k8_hid(&hid_entries);
+                let k8_reopen = match (&active_k8, desired_k8) {
+                    (Some(cur), Some(des)) => cur.path != des.path,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if desired_k8.is_none() {
+                    active_k8 = None;
+                } else if k8_reopen {
+                    active_k8 = desired_k8.and_then(|d| {
+                        open_hid(&d.path, GENERIC_READ | GENERIC_WRITE, true).map(|h| ActiveK8 {
+                            handle: h,
+                            path: d.path.clone(),
+                            pid: d.pid,
+                            in_len: d.in_len as usize,
+                            out_len: d.out_len as usize,
+                        })
+                    });
+                }
             }
+
+            // Scan BT PnP on forced events (instant WM_DEVICECHANGE!) or every 30s — slashes SetupDi work by 3x.
+            if forced || last_bt_scan.elapsed() >= Duration::from_secs(30) {
+                bt_cache = scan_connected_bt_devices();
+                last_bt_scan = Instant::now();
+            }
+
+            let bt_g6 = bt_cache.iter().find(|d| is_g6_he_bt(d));
+            let bt_k8 = bt_cache.iter().find(|d| is_k8_max_bt(d));
 
             // Query G6 HE HID (wired or 2.4 GHz).
             let mut mouse = MouseState {
@@ -417,6 +470,7 @@ fn worker_loop<F>(
 
             let mut hid_online = false;
             let mut mouse_explicitly_offline = false;
+            let mut g6_io_err = false;
             if let Some(ref g6) = active_g6 {
                 let mut linked = true;
                 if g6.pid == G6_HE_DONGLE_PID {
@@ -437,11 +491,17 @@ fn worker_loop<F>(
                                         break;
                                     }
                                 }
-                                _ => break,
+                                Ok(None) => break,
+                                Err(_) => {
+                                    linked = false;
+                                    g6_io_err = true;
+                                    break;
+                                }
                             }
                         }
                     } else {
                         linked = false;
+                        g6_io_err = true;
                     }
                 }
 
@@ -473,17 +533,27 @@ fn worker_loop<F>(
                                         break;
                                     }
                                 }
-                                _ => break,
+                                Ok(None) => break,
+                                Err(_) => {
+                                    g6_io_err = true;
+                                    break;
+                                }
                             }
                         }
+                    } else {
+                        g6_io_err = true;
                     }
                 }
             }
+            if g6_io_err {
+                active_g6 = None;
+            }
 
             if hid_online {
-                last_mouse_seen = Some(Instant::now());
+                g6_misses = 0;
                 last_mouse_state = Some(mouse.clone());
             } else if let Some(bt) = bt_g6 {
+                g6_misses = 0;
                 if let Some(pct) = bt.battery {
                     last_mouse_batt = Some(pct);
                 }
@@ -494,33 +564,44 @@ fn worker_loop<F>(
                     charging: ChargingState::NotCharging,
                     profile: last_profile,
                 };
-                last_mouse_seen = Some(Instant::now());
                 last_mouse_state = Some(mouse.clone());
-            } else if !mouse_explicitly_offline {
-                // Keep last-known online state briefly ONLY on transient timeout during 2.4 GHz <-> BT handoff.
-                // When the dongle explicitly reports link=0 (and BT isn't connected), drop it immediately.
-                if let (Some(seen), Some(prev)) = (last_mouse_seen, last_mouse_state.as_ref()) {
-                    if seen.elapsed() < grace {
-                        mouse = prev.clone();
-                    } else {
-                        last_mouse_seen = None;
-                        last_mouse_state = None;
-                    }
-                }
-            } else {
-                last_mouse_seen = None;
+            } else if mouse_explicitly_offline {
+                g6_misses = 0;
                 last_mouse_state = None;
+            } else {
+                // Require 2 consecutive missed timeouts before hiding (prevents transient flicker).
+                g6_misses = g6_misses.saturating_add(1);
+                if g6_misses < 2 {
+                    if let Some(prev) = last_mouse_state.as_ref() {
+                        mouse = prev.clone();
+                    }
+                } else {
+                    last_mouse_state = None;
+                }
             }
 
-            // Query K8 Max (USB > 2.4 GHz > Bluetooth).
-            let keyboard = if let Some(kb) = query_k8_hid(&hid_entries, io_ev) {
+            // Query K8 Max (cached handle: USB > 2.4 GHz > Bluetooth).
+            let mut k8_result: Option<KeyboardState> = None;
+            let mut k8_io_err = false;
+            if let Some(ref k8) = active_k8 {
+                match query_k8_open(k8, io_ev) {
+                    Ok(res) => k8_result = res,
+                    Err(()) => k8_io_err = true,
+                }
+            }
+            if k8_io_err {
+                active_k8 = None;
+            }
+
+            let keyboard = if let Some(kb) = k8_result {
+                kb_misses = 0;
                 if kb.battery.is_some() {
                     last_kb_batt = kb.battery;
                 }
-                last_kb_seen = Some(Instant::now());
                 last_kb_state = Some(kb.clone());
                 kb
             } else if let Some(bt) = bt_k8 {
+                kb_misses = 0;
                 if bt.battery.is_some() {
                     last_kb_batt = bt.battery;
                 }
@@ -532,14 +613,18 @@ fn worker_loop<F>(
                     charging: ChargingState::NotCharging,
                     unpatched_hid: false,
                 };
-                last_kb_seen = Some(Instant::now());
                 last_kb_state = Some(kb.clone());
                 kb
-            } else if let (Some(seen), Some(prev)) = (last_kb_seen, last_kb_state.as_ref()) {
-                if seen.elapsed() < grace {
-                    prev.clone()
+            } else {
+                // Require 2 consecutive missed polls so 1 wireless hiccup NEVER blinks the keyboard icon!
+                kb_misses = kb_misses.saturating_add(1);
+                if kb_misses < 2 {
+                    if let Some(prev) = last_kb_state.as_ref() {
+                        prev.clone()
+                    } else {
+                        KeyboardState::default()
+                    }
                 } else {
-                    last_kb_seen = None;
                     last_kb_state = None;
                     KeyboardState {
                         connected: false,
@@ -550,23 +635,14 @@ fn worker_loop<F>(
                         unpatched_hid: false,
                     }
                 }
-            } else {
-                KeyboardState {
-                    connected: false,
-                    transport: Transport::None,
-                    battery: last_kb_batt,
-                    voltage_mv: None,
-                    charging: ChargingState::NotCharging,
-                    unpatched_hid: false,
-                }
             };
 
-            let bt_others: Vec<BtDeviceState> = bt_all
-                .into_iter()
+            let bt_others: Vec<BtDeviceState> = bt_cache
+                .iter()
                 .filter(|d| !is_g6_he_bt(d) && !is_k8_max_bt(d))
                 .map(|d| BtDeviceState {
-                    key: d.container_id,
-                    name: d.name,
+                    key: d.container_id.clone(),
+                    name: d.name.clone(),
                     battery: d.battery,
                     glyph: d.glyph,
                 })

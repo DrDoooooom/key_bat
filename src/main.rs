@@ -3,7 +3,6 @@
 mod bluetooth;
 mod hid;
 mod history;
-mod icon;
 mod keychron;
 mod model;
 mod render;
@@ -14,7 +13,7 @@ use std::mem::{size_of, zeroed};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::{
-    atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock,
 };
 
@@ -54,15 +53,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
     WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
-    WS_VISIBLE,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 
 use hid::to_wide_null;
 use history::{clear_history, history_buttons, history_csv_path, render_history_window, HistoryAction};
-use icon::render_device_icon;
 use keychron::Worker;
-use model::{DeviceGlyph, Snapshot};
+use model::Snapshot;
 use render::{render_taskbar_strip, SlotHitbox};
 
 const WM_TRAY_CALLBACK: u32 = WM_USER + 1;
@@ -140,13 +138,14 @@ struct AppState {
 }
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static DARK_THEME: AtomicBool = AtomicBool::new(true);
 static HISTORY_HWND: AtomicUsize = AtomicUsize::new(0);
 static HISTORY_RANGE_SECS: AtomicU64 = AtomicU64::new(86_400);
 static HISTORY_HOVER: AtomicU32 = AtomicU32::new(0);
 static OPEN_MENU: AtomicUsize = AtomicUsize::new(0);
 static APP: OnceLock<Mutex<AppState>> = OnceLock::new();
 
-fn is_dark_taskbar() -> bool {
+fn read_dark_taskbar_reg() -> bool {
     let key_w = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
     let val_w = to_wide_null("SystemUsesLightTheme");
     let mut hkey: HKEY = null_mut();
@@ -168,11 +167,11 @@ fn is_dark_taskbar() -> bool {
             && ty == REG_DWORD
     };
     unsafe { RegCloseKey(hkey) };
-    if ok {
-        val == 0
-    } else {
-        true
-    }
+    if ok { val == 0 } else { true }
+}
+
+fn is_dark_taskbar() -> bool {
+    DARK_THEME.load(Ordering::Relaxed)
 }
 
 fn copy_tip(dst: &mut [u16; 128], text: &str) {
@@ -516,27 +515,19 @@ fn sync_backup_icon(hwnd: HWND, force_add: bool) {
         return;
     }
 
-    let hicon = render_device_icon(
-        DeviceGlyph::Mouse,
-        snap.mouse.battery,
-        snap.mouse.charging,
-        snap.mouse.connected,
-        snap.mouse.profile,
-    );
+    // Use crisp embedded app icon resource (no redundant pixelated mouse bitmap or per-poll alloc!).
+    let hicon = if old_icon != 0 {
+        old_icon as HICON
+    } else {
+        let hinst = unsafe { GetModuleHandleW(null()) };
+        unsafe { LoadIconW(hinst, 1usize as *const u16) }
+    };
     let is_new = force_add || old_icon == 0;
-
     update_backup_tray(hwnd, hicon, &tip, is_new);
 
-    let prev = {
-        let mut app = app_lock.lock().unwrap();
-        let p = app.backup_icon;
-        app.backup_icon = hicon as usize;
-        app.last_backup_tip = tip;
-        p
-    };
-    if prev != 0 {
-        unsafe { DestroyIcon(prev as HICON) };
-    }
+    let mut app = app_lock.lock().unwrap();
+    app.backup_icon = hicon as usize;
+    app.last_backup_tip = tip;
 }
 
 fn format_menu_mouse(snap: &Snapshot) -> String {
@@ -936,12 +927,25 @@ fn show_context_menu(hwnd: HWND) {
     let mut pt: POINT = unsafe { zeroed() };
     unsafe {
         GetCursorPos(&mut pt);
+        // Always anchor the bottom of the popup strictly ABOVE the taskbar so Exit is never clipped!
+        let tray_cls = to_wide_null("Shell_TrayWnd");
+        let tray_hwnd = FindWindowW(tray_cls.as_ptr(), null());
+        let anchor_y = if !tray_hwnd.is_null() {
+            let mut tr: RECT = zeroed();
+            if GetWindowRect(tray_hwnd, &mut tr) != 0 && pt.y >= tr.top {
+                tr.top - 4
+            } else {
+                pt.y
+            }
+        } else {
+            pt.y
+        };
         SetForegroundWindow(hwnd);
         TrackPopupMenu(
             hmenu,
             TPM_LEFTALIGN | TPM_BOTTOMALIGN,
             pt.x,
-            pt.y,
+            anchor_y,
             0,
             hwnd,
             null(),
@@ -1034,19 +1038,19 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             if wparam == TIMER_POLL_ID {
                 if let Some(app_lock) = APP.get() {
-                    app_lock.lock().unwrap().worker.trigger_poll();
+                    app_lock.lock().unwrap().worker.trigger_poll(false);
                 }
             } else if wparam == TIMER_DEBOUNCE_ID {
                 KillTimer(hwnd, TIMER_DEBOUNCE_ID);
                 if let Some(app_lock) = APP.get() {
-                    app_lock.lock().unwrap().worker.trigger_poll();
+                    app_lock.lock().unwrap().worker.trigger_poll(true);
                 }
                 // Classic BT HFP publishes battery/connection ~1s after initial arrival.
                 SetTimer(hwnd, TIMER_FOLLOWUP_ID, FOLLOWUP_MS, None);
             } else if wparam == TIMER_FOLLOWUP_ID {
                 KillTimer(hwnd, TIMER_FOLLOWUP_ID);
                 if let Some(app_lock) = APP.get() {
-                    app_lock.lock().unwrap().worker.trigger_poll();
+                    app_lock.lock().unwrap().worker.trigger_poll(true);
                 }
             } else if wparam == TIMER_LAYOUT_ID {
                 refresh_widget(false);
@@ -1058,6 +1062,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            DARK_THEME.store(read_dark_taskbar_reg(), Ordering::Relaxed);
             refresh_widget(true);
             0
         }
@@ -1072,7 +1077,7 @@ unsafe extern "system" fn wnd_proc(
             match wparam & 0xFFFF {
                 CMD_REFRESH => {
                     if let Some(app_lock) = APP.get() {
-                        app_lock.lock().unwrap().worker.trigger_poll();
+                        app_lock.lock().unwrap().worker.trigger_poll(true);
                     }
                     refresh_widget(true);
                 }
@@ -1123,8 +1128,63 @@ fn dump_live_snapshot(out_path: &str) {
     let _ = std::fs::write(out_path, format!("{s:#?}"));
 }
 
+fn run_bench(out_path: &str) {
+    use std::time::Instant;
+    let t0 = Instant::now();
+    let hid = hid::enumerate_hid_by_vid(0x3434);
+    let t_hid = t0.elapsed();
+
+    let t1 = Instant::now();
+    let bt = bluetooth::scan_connected_bt_devices();
+    let t_bt = t1.elapsed();
+
+    let t2 = Instant::now();
+    let snap = Snapshot {
+        keyboard: model::KeyboardState { connected: true, transport: model::Transport::Wireless24g, battery: Some(91), voltage_mv: Some(4034), charging: model::ChargingState::NotCharging, unpatched_hid: false },
+        mouse: model::MouseState { connected: true, transport: model::Transport::Wireless24g, battery: Some(93), charging: model::ChargingState::NotCharging, profile: Some(model::MouseProfile::Ddm) },
+        bt_others: vec![],
+    };
+    let _ = render_taskbar_strip(&snap, 60, true);
+    let t_render_cold = t2.elapsed();
+
+    let t3 = Instant::now();
+    for _ in 0..50 {
+        let _ = render_taskbar_strip(&snap, 60, true);
+    }
+    let t_render_warm = t3.elapsed() / 50;
+
+    let csv_info = match history_csv_path() {
+        Some(p) => match std::fs::metadata(&p) {
+            Ok(m) => {
+                let lines = std::fs::read_to_string(&p).map(|s| s.lines().count()).unwrap_or(0);
+                format!("{} B ({lines} lines)", m.len())
+            }
+            Err(_) => "missing".into(),
+        },
+        None => "no path".into(),
+    };
+
+    let report = format!(
+        "hid_enum_us={}\nhid_count={}\nbt_scan_us={}\nbt_connected={}\nrender_cold_us={}\nrender_warm_avg_us={}\nhistory_csv={}\n",
+        t_hid.as_micros(),
+        hid.len(),
+        t_bt.as_micros(),
+        bt.len(),
+        t_render_cold.as_micros(),
+        t_render_warm.as_micros(),
+        csv_info,
+    );
+    let _ = std::fs::write(out_path, report);
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--bench") {
+        if let Some(p) = args.get(1) {
+            run_bench(p);
+        }
+        return;
+    }
     if args.first().map(String::as_str) == Some("--dump") {
         if let Some(p) = args.get(1) {
             dump_live_snapshot(p);
@@ -1154,13 +1214,13 @@ fn main() {
                         key: "buds".into(),
                         name: "OnePlus Buds Pro 3".into(),
                         battery: Some(100),
-                        glyph: DeviceGlyph::Earbuds,
+                        glyph: model::DeviceGlyph::Earbuds,
                     },
                     model::BtDeviceState {
                         key: "hp".into(),
                         name: "Sony WH-CH520".into(),
                         battery: Some(80),
-                        glyph: DeviceGlyph::Headphones,
+                        glyph: model::DeviceGlyph::Headphones,
                     },
                 ],
             };
@@ -1260,7 +1320,7 @@ fn main() {
     let title = to_wide_null("KeyBatMonitor");
     let msg_hwnd = unsafe {
         CreateWindowExW(
-            0,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             msg_class.as_ptr(),
             title.as_ptr(),
             WS_POPUP,
@@ -1277,6 +1337,7 @@ fn main() {
     if msg_hwnd.is_null() {
         return;
     }
+    DARK_THEME.store(read_dark_taskbar_reg(), Ordering::Relaxed);
 
     // Register for ALL device interface arrivals/removals (USB HID + Bluetooth Classic/LE!).
     let mut dbi: DEV_BROADCAST_DEVICEINTERFACE_W = unsafe { zeroed() };

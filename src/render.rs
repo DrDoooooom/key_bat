@@ -25,7 +25,7 @@ pub struct RenderedStrip {
 type GlyphMap = HashMap<char, (Metrics, Vec<u8>)>;
 static GLYPH_CACHE: OnceLock<Mutex<HashMap<u32, GlyphMap>>> = OnceLock::new();
 
-fn get_glyph_map(px_size: f32, chars: &str) -> GlyphMap {
+fn with_glyph_map<R>(px_size: f32, chars: &str, f: impl FnOnce(&GlyphMap) -> R) -> R {
     let key = (px_size * 10.0).round() as u32;
     let cache = GLYPH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache.lock().unwrap();
@@ -49,48 +49,58 @@ fn get_glyph_map(px_size: f32, chars: &str) -> GlyphMap {
             }
         }
     }
-    entry.clone()
+    f(entry)
+}
+
+pub fn measure_text_width(text: &str, px_size: f32) -> f32 {
+    with_glyph_map(px_size, text, |map| {
+        text.chars()
+            .filter_map(|ch| map.get(&ch))
+            .map(|(m, _)| m.advance_width)
+            .sum()
+    })
 }
 
 pub fn draw_text_at(pm: &mut Pixmap, x: f32, y: f32, text: &str, px_size: f32, color: (u8, u8, u8)) {
-    let map = get_glyph_map(px_size, text);
-    let glyphs: Vec<&(Metrics, Vec<u8>)> = text.chars().filter_map(|ch| map.get(&ch)).collect();
-    if glyphs.is_empty() {
-        return;
-    }
-    let baseline = y + px_size * 0.85;
-    let mut pen_x = x;
-    let pw = pm.width() as i32;
-    let ph = pm.height() as i32;
-    let data = pm.data_mut();
-
-    for (m, bmp) in glyphs {
-        let gx = (pen_x + m.xmin as f32).round() as i32;
-        let gy = (baseline - m.ymin as f32 - m.height as f32).round() as i32;
-        for row in 0..m.height as i32 {
-            let py = gy + row;
-            if py < 0 || py >= ph {
-                continue;
-            }
-            for col in 0..m.width as i32 {
-                let px = gx + col;
-                if px < 0 || px >= pw {
-                    continue;
-                }
-                let cov = bmp[(row * m.width as i32 + col) as usize] as f32 / 255.0;
-                if cov <= 0.004 {
-                    continue;
-                }
-                let idx = ((py * pw + px) * 4) as usize;
-                let inv = 1.0 - cov;
-                data[idx] = (color.0 as f32 * cov + data[idx] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                data[idx + 1] = (color.1 as f32 * cov + data[idx + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                data[idx + 2] = (color.2 as f32 * cov + data[idx + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                data[idx + 3] = (255.0 * cov + data[idx + 3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-            }
+    with_glyph_map(px_size, text, |map| {
+        let glyphs: Vec<&(Metrics, Vec<u8>)> = text.chars().filter_map(|ch| map.get(&ch)).collect();
+        if glyphs.is_empty() {
+            return;
         }
-        pen_x += m.advance_width;
-    }
+        let baseline = y + px_size * 0.85;
+        let mut pen_x = x;
+        let pw = pm.width() as i32;
+        let ph = pm.height() as i32;
+        let data = pm.data_mut();
+
+        for (m, bmp) in glyphs {
+            let gx = (pen_x + m.xmin as f32).round() as i32;
+            let gy = (baseline - m.ymin as f32 - m.height as f32).round() as i32;
+            for row in 0..m.height as i32 {
+                let py = gy + row;
+                if py < 0 || py >= ph {
+                    continue;
+                }
+                for col in 0..m.width as i32 {
+                    let px = gx + col;
+                    if px < 0 || px >= pw {
+                        continue;
+                    }
+                    let cov = bmp[(row * m.width as i32 + col) as usize] as f32 / 255.0;
+                    if cov <= 0.004 {
+                        continue;
+                    }
+                    let idx = ((py * pw + px) * 4) as usize;
+                    let inv = 1.0 - cov;
+                    data[idx] = (color.0 as f32 * cov + data[idx] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 1] = (color.1 as f32 * cov + data[idx + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 2] = (color.2 as f32 * cov + data[idx + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 3] = (255.0 * cov + data[idx + 3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            pen_x += m.advance_width;
+        }
+    });
 }
 
 fn c_rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
@@ -440,52 +450,47 @@ fn draw_charging_bolt(pm: &mut Pixmap, cx: f32, cy: f32, s: f32) {
 }
 
 fn draw_text_centered(pm: &mut Pixmap, cx: f32, cy: f32, text: &str, px_size: f32, color: (u8, u8, u8)) {
-    let map = get_glyph_map(px_size, "0123456789%-CHGFUL");
-    let glyphs: Vec<&(Metrics, Vec<u8>)> = text.chars().filter_map(|ch| map.get(&ch)).collect();
-    if glyphs.is_empty() {
-        return;
-    }
-    let total_w: i32 = glyphs.iter().map(|(m, _)| m.advance_width.round() as i32).sum();
-    let max_h = glyphs.iter().map(|(m, _)| m.height as i32).max().unwrap_or(0);
-    let baseline = cy + max_h as f32 * 0.5;
-    let mut pen_x = cx - total_w as f32 * 0.5;
-    let pw = pm.width() as i32;
-    let ph = pm.height() as i32;
-    let data = pm.data_mut();
-
-    for (m, bmp) in glyphs {
-        let gx = (pen_x + m.xmin as f32).round() as i32;
-        let gy = (baseline - m.ymin as f32 - m.height as f32).round() as i32;
-        for row in 0..m.height as i32 {
-            let py = gy + row;
-            if py < 0 || py >= ph {
-                continue;
-            }
-            for col in 0..m.width as i32 {
-                let px = gx + col;
-                if px < 0 || px >= pw {
-                    continue;
-                }
-                let cov = bmp[(row * m.width as i32 + col) as usize] as f32 / 255.0;
-                if cov <= 0.004 {
-                    continue;
-                }
-                let idx = ((py * pw + px) * 4) as usize;
-                // tiny-skia stores premultiplied RGBA8.
-                let inv = 1.0 - cov;
-                let dr = data[idx] as f32;
-                let dg = data[idx + 1] as f32;
-                let db = data[idx + 2] as f32;
-                let da = data[idx + 3] as f32;
-
-                data[idx] = (color.0 as f32 * cov + dr * inv).round().clamp(0.0, 255.0) as u8;
-                data[idx + 1] = (color.1 as f32 * cov + dg * inv).round().clamp(0.0, 255.0) as u8;
-                data[idx + 2] = (color.2 as f32 * cov + db * inv).round().clamp(0.0, 255.0) as u8;
-                data[idx + 3] = (255.0 * cov + da * inv).round().clamp(0.0, 255.0) as u8;
-            }
+    with_glyph_map(px_size, "0123456789%-CHGFUL", |map| {
+        let glyphs: Vec<&(Metrics, Vec<u8>)> = text.chars().filter_map(|ch| map.get(&ch)).collect();
+        if glyphs.is_empty() {
+            return;
         }
-        pen_x += m.advance_width;
-    }
+        let total_w: i32 = glyphs.iter().map(|(m, _)| m.advance_width.round() as i32).sum();
+        let max_h = glyphs.iter().map(|(m, _)| m.height as i32).max().unwrap_or(0);
+        let baseline = cy + max_h as f32 * 0.5;
+        let mut pen_x = cx - total_w as f32 * 0.5;
+        let pw = pm.width() as i32;
+        let ph = pm.height() as i32;
+        let data = pm.data_mut();
+
+        for (m, bmp) in glyphs {
+            let gx = (pen_x + m.xmin as f32).round() as i32;
+            let gy = (baseline - m.ymin as f32 - m.height as f32).round() as i32;
+            for row in 0..m.height as i32 {
+                let py = gy + row;
+                if py < 0 || py >= ph {
+                    continue;
+                }
+                for col in 0..m.width as i32 {
+                    let px = gx + col;
+                    if px < 0 || px >= pw {
+                        continue;
+                    }
+                    let cov = bmp[(row * m.width as i32 + col) as usize] as f32 / 255.0;
+                    if cov <= 0.004 {
+                        continue;
+                    }
+                    let idx = ((py * pw + px) * 4) as usize;
+                    let inv = 1.0 - cov;
+                    data[idx] = (color.0 as f32 * cov + data[idx] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 1] = (color.1 as f32 * cov + data[idx + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 2] = (color.2 as f32 * cov + data[idx + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 3] = (255.0 * cov + data[idx + 3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            pen_x += m.advance_width;
+        }
+    });
 }
 
 fn pct_text_color(pct: Option<u8>, charging: ChargingState, connected: bool, dark_theme: bool) -> (u8, u8, u8) {

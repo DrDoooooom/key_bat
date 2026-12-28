@@ -9,7 +9,7 @@ use tiny_skia::{
 };
 
 use crate::model::{ChargingState, Snapshot, Transport};
-use crate::render::{draw_text_at, push_round_rect};
+use crate::render::{draw_text_at, measure_text_width, push_round_rect};
 
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
@@ -44,12 +44,28 @@ fn now_unix() -> u64 {
 }
 
 const MIN_SAMPLE_INTERVAL_SECS: u64 = 300; // 5 minutes for minor ±1% jitter
-const FLUSH_INTERVAL_SECS: u64 = 300;      // Batch disk flushes to at most every 5 minutes
+const FLUSH_INTERVAL_SECS: u64 = 600;      // Batch disk flushes to at most every 10 minutes
+const MAX_HISTORY_ROWS: usize = 2000;
+const MAX_HISTORY_AGE_SECS: u64 = 30 * 86_400;
+
+fn median3(buf: &[u8]) -> u8 {
+    match buf.len() {
+        0 => 0,
+        1 => buf[0],
+        2 => ((buf[0] as u16 + buf[1] as u16) / 2) as u8,
+        _ => {
+            let mut tmp = [buf[buf.len() - 3], buf[buf.len() - 2], buf[buf.len() - 1]];
+            tmp.sort_unstable();
+            tmp[1]
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct HistoryLogger {
     last_written: HashMap<String, LastSample>,
     last_unplugged_pct: HashMap<String, u8>,
+    kb_pct_window: Vec<u8>,
     pending_rows: Vec<String>,
     last_flush_ts: u64,
 }
@@ -65,14 +81,21 @@ impl HistoryLogger {
             if let Some(raw_pct) = snap.keyboard.battery {
                 let ch = match snap.keyboard.charging {
                     ChargingState::NotCharging => {
-                        self.last_unplugged_pct.insert("K8 Max".into(), raw_pct);
+                        self.kb_pct_window.push(raw_pct);
+                        if self.kb_pct_window.len() > 3 {
+                            self.kb_pct_window.remove(0);
+                        }
+                        let smoothed = median3(&self.kb_pct_window);
+                        self.last_unplugged_pct.insert("K8 Max".into(), smoothed);
                         0
                     }
                     ChargingState::Charging => 1,
                     ChargingState::Full => 2,
                 };
-                // Avoid fake voltage-inflation 100% spikes while USB charging; use last unplugged %.
+                // Avoid fake voltage-inflation 100% spikes while USB charging; smooth ±5% RGB sag.
                 let pct = if ch == 1 {
+                    *self.last_unplugged_pct.get("K8 Max").unwrap_or(&raw_pct)
+                } else if ch == 0 {
                     *self.last_unplugged_pct.get("K8 Max").unwrap_or(&raw_pct)
                 } else {
                     raw_pct
@@ -152,6 +175,35 @@ impl HistoryLogger {
                 let _ = writeln!(file, "{line}");
             }
             self.last_flush_ts = now_unix();
+        }
+        // Keep history.csv permanently tiny (<100 KB): prune rows older than 30d or >2000 rows.
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() > 64 * 1024 {
+                if let Ok(text) = fs::read_to_string(&path) {
+                    let cutoff = now_unix().saturating_sub(MAX_HISTORY_AGE_SECS);
+                    let mut kept: Vec<&str> = text
+                        .lines()
+                        .filter(|l| {
+                            !l.is_empty()
+                                && !l.starts_with("unix_ts")
+                                && l.split(',')
+                                    .next()
+                                    .and_then(|s| s.parse::<u64>().ok())
+                                    .map(|t| t >= cutoff)
+                                    .unwrap_or(false)
+                        })
+                        .collect();
+                    if kept.len() > MAX_HISTORY_ROWS {
+                        kept = kept[kept.len() - MAX_HISTORY_ROWS..].to_vec();
+                    }
+                    let mut out = String::from("unix_ts,device,transport,pct,charging,mv,profile\n");
+                    for r in kept {
+                        out.push_str(r);
+                        out.push('\n');
+                    }
+                    let _ = fs::write(&path, out);
+                }
+            }
         }
     }
 
@@ -664,8 +716,8 @@ pub fn render_history_with_entries(
             let st = Stroke { width: 1.0, ..Stroke::default() };
             pm.stroke_path(&p, &paint_solid(stroke), &st, Transform::identity(), None);
         }
-        let approx_w = b.label.len() as f32 * 5.8;
-        let tx = b.x + (b.w - approx_w) * 0.5;
+        let tw = measure_text_width(b.label, 11.8);
+        let tx = b.x + (b.w - tw) * 0.5;
         let ty = b.y + 6.5;
         draw_text_at(&mut pm, tx, ty, b.label, 11.8, txt_col);
     }
