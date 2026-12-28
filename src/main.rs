@@ -43,20 +43,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW, GetClassNameW, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetParent, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    UpdateLayeredWindow, GWL_EXSTYLE, GWL_STYLE, HICON, HWND_TOP, MF_CHECKED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA, WM_APP, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    IsWindowVisible, KillTimer, LoadIconW, ModifyMenuW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetParent,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    UpdateLayeredWindow, GWL_EXSTYLE, GWL_STYLE, HICON, HMENU, HWND_TOP, MF_BYCOMMAND, MF_CHECKED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA, WM_APP,
+    WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_KEYDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE,
 };
 
 use hid::to_wide_null;
-use history::{clear_history, history_csv_path, render_history_window};
+use history::{clear_history, history_buttons, history_csv_path, render_history_window, HistoryAction};
 use icon::render_device_icon;
 use keychron::Worker;
 use model::{DeviceGlyph, Snapshot};
@@ -69,7 +70,7 @@ const TIMER_POLL_ID: usize = 1;
 const TIMER_DEBOUNCE_ID: usize = 2;
 const TIMER_LAYOUT_ID: usize = 3;
 const POLL_INTERVAL_MS: u32 = 45_000;
-const DEBOUNCE_MS: u32 = 1_500;
+const DEBOUNCE_MS: u32 = 400;
 const LAYOUT_CHECK_MS: u32 = 500;
 
 const ICON_ID_BACKUP: u32 = 1;
@@ -81,10 +82,8 @@ const CMD_AUTOSTART: usize = 1004;
 const CMD_TOGGLE_BAR: usize = 1005;
 const CMD_EXIT: usize = 1006;
 
-const BTN_24H: usize = 2001;
-const BTN_7D: usize = 2002;
-const BTN_OPEN_CSV: usize = 2003;
-const BTN_CLEAR_HIST: usize = 2004;
+const CMD_INFO_MOUSE: usize = 9001;
+const CMD_INFO_KB: usize = 9002;
 const VK_ESCAPE: usize = 0x1B;
 
 const LAUNCHER_CHROME_PROXY: &str = r"C:\Program Files\Google\Chrome\Application\chrome_proxy.exe";
@@ -123,6 +122,7 @@ struct AppState {
     tray_parent: usize,
     tooltip_hwnd: usize,
     backup_icon: usize,
+    last_backup_tip: String,
     slots: Vec<SlotHitbox>,
     hovered_slot: Option<usize>,
     bar_enabled: bool,
@@ -136,6 +136,8 @@ struct AppState {
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static HISTORY_HWND: AtomicUsize = AtomicUsize::new(0);
 static HISTORY_RANGE_SECS: AtomicU64 = AtomicU64::new(86_400);
+static HISTORY_HOVER: AtomicU32 = AtomicU32::new(0);
+static OPEN_MENU: AtomicUsize = AtomicUsize::new(0);
 static APP: OnceLock<Mutex<AppState>> = OnceLock::new();
 
 fn is_dark_taskbar() -> bool {
@@ -492,11 +494,15 @@ fn refresh_widget(redraw: bool) {
 
 fn sync_backup_icon(hwnd: HWND, force_add: bool) {
     let Some(app_lock) = APP.get() else { return };
-    let (snap, old_icon) = {
+    let (snap, old_icon, last_tip) = {
         let app = app_lock.lock().unwrap();
         let snap = app.snapshot.lock().unwrap().clone();
-        (snap, app.backup_icon)
+        (snap, app.backup_icon, app.last_backup_tip.clone())
     };
+    let tip = summary_tooltip(&snap);
+    if !force_add && old_icon != 0 && tip == last_tip {
+        return;
+    }
 
     let hicon = render_device_icon(
         DeviceGlyph::Mouse,
@@ -506,7 +512,6 @@ fn sync_backup_icon(hwnd: HWND, force_add: bool) {
         snap.mouse.profile,
     );
     let is_new = force_add || old_icon == 0;
-    let tip = summary_tooltip(&snap);
 
     update_backup_tray(hwnd, hicon, &tip, is_new);
 
@@ -514,10 +519,86 @@ fn sync_backup_icon(hwnd: HWND, force_add: bool) {
         let mut app = app_lock.lock().unwrap();
         let p = app.backup_icon;
         app.backup_icon = hicon as usize;
+        app.last_backup_tip = tip;
         p
     };
     if prev != 0 {
         unsafe { DestroyIcon(prev as HICON) };
+    }
+}
+
+fn format_menu_mouse(snap: &Snapshot) -> String {
+    if snap.mouse.connected {
+        let pct = snap
+            .mouse
+            .battery
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "--".into());
+        let prof = snap
+            .mouse
+            .profile
+            .map(|p| format!(" · {}", p.name()))
+            .unwrap_or_default();
+        format!(
+            "G6 HE ({}) — {pct}{}{prof}",
+            snap.mouse.transport.label(),
+            snap.mouse.charging.label()
+        )
+    } else {
+        "G6 HE — Offline".to_string()
+    }
+}
+
+fn format_menu_kb(snap: &Snapshot) -> String {
+    if snap.keyboard.connected {
+        let pct = snap
+            .keyboard
+            .battery
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "--".into());
+        let mv = snap
+            .keyboard
+            .voltage_mv
+            .map(|v| format!(" · {v} mV"))
+            .unwrap_or_default();
+        format!(
+            "K8 Max ({}) — {pct}{}{mv}",
+            snap.keyboard.transport.label(),
+            snap.keyboard.charging.label()
+        )
+    } else {
+        "K8 Max — Offline".to_string()
+    }
+}
+
+fn refresh_open_menu_text() {
+    let menu = OPEN_MENU.load(Ordering::SeqCst) as HMENU;
+    if menu.is_null() {
+        return;
+    }
+    let Some(app_lock) = APP.get() else { return };
+    let snap = {
+        let app = app_lock.lock().unwrap();
+        let s = app.snapshot.lock().unwrap().clone();
+        s
+    };
+    let m_w = to_wide_null(&format_menu_mouse(&snap));
+    let k_w = to_wide_null(&format_menu_kb(&snap));
+    unsafe {
+        ModifyMenuW(
+            menu,
+            CMD_INFO_MOUSE as u32,
+            MF_BYCOMMAND | MF_STRING | MF_GRAYED,
+            CMD_INFO_MOUSE,
+            m_w.as_ptr(),
+        );
+        ModifyMenuW(
+            menu,
+            CMD_INFO_KB as u32,
+            MF_BYCOMMAND | MF_STRING | MF_GRAYED,
+            CMD_INFO_KB,
+            k_w.as_ptr(),
+        );
     }
 }
 
@@ -587,6 +668,39 @@ fn open_history_csv() {
     }
 }
 
+fn hover_to_code(h: Option<HistoryAction>) -> u32 {
+    match h {
+        None => 0,
+        Some(HistoryAction::Range24h) => 1,
+        Some(HistoryAction::Range7d) => 2,
+        Some(HistoryAction::OpenCsv) => 3,
+        Some(HistoryAction::ClearHistory) => 4,
+    }
+}
+
+fn code_to_hover(code: u32) -> Option<HistoryAction> {
+    match code {
+        1 => Some(HistoryAction::Range24h),
+        2 => Some(HistoryAction::Range7d),
+        3 => Some(HistoryAction::OpenCsv),
+        4 => Some(HistoryAction::ClearHistory),
+        _ => None,
+    }
+}
+
+fn hit_history_btn(hwnd: HWND, lparam: LPARAM) -> Option<HistoryAction> {
+    let mut rc: RECT = unsafe { zeroed() };
+    unsafe { GetClientRect(hwnd, &mut rc) };
+    let w = (rc.right - rc.left).max(360) as u32;
+    let h = (rc.bottom - rc.top).max(260) as u32;
+    let x = (lparam & 0xFFFF) as i16 as f32;
+    let y = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+    history_buttons(w, h)
+        .into_iter()
+        .find(|b| x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h)
+        .map(|b| b.action)
+}
+
 unsafe extern "system" fn history_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -604,22 +718,31 @@ unsafe extern "system" fn history_wnd_proc(
             }
             0
         }
-        WM_COMMAND => {
-            match wparam & 0xFFFF {
-                BTN_24H => {
-                    HISTORY_RANGE_SECS.store(86_400, Ordering::Relaxed);
-                    InvalidateRect(hwnd, null(), 0);
+        WM_MOUSEMOVE => {
+            let hit = hit_history_btn(hwnd, lparam);
+            let code = hover_to_code(hit);
+            if HISTORY_HOVER.swap(code, Ordering::Relaxed) != code {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            if let Some(action) = hit_history_btn(hwnd, lparam) {
+                match action {
+                    HistoryAction::Range24h => {
+                        HISTORY_RANGE_SECS.store(86_400, Ordering::Relaxed);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    HistoryAction::Range7d => {
+                        HISTORY_RANGE_SECS.store(7 * 86_400, Ordering::Relaxed);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    HistoryAction::OpenCsv => open_history_csv(),
+                    HistoryAction::ClearHistory => {
+                        clear_history();
+                        InvalidateRect(hwnd, null(), 0);
+                    }
                 }
-                BTN_7D => {
-                    HISTORY_RANGE_SECS.store(7 * 86_400, Ordering::Relaxed);
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                BTN_OPEN_CSV => open_history_csv(),
-                BTN_CLEAR_HIST => {
-                    clear_history();
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                _ => {}
             }
             0
         }
@@ -628,9 +751,16 @@ unsafe extern "system" fn history_wnd_proc(
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc: RECT = zeroed();
             GetClientRect(hwnd, &mut rc);
-            let w = (rc.right - rc.left).max(320) as u32;
-            let h = (rc.bottom - rc.top).max(240) as u32;
-            let pm = render_history_window(w, h, HISTORY_RANGE_SECS.load(Ordering::Relaxed), is_dark_taskbar());
+            let w = (rc.right - rc.left).max(360) as u32;
+            let h = (rc.bottom - rc.top).max(260) as u32;
+            let hover = code_to_hover(HISTORY_HOVER.load(Ordering::Relaxed));
+            let pm = render_history_window(
+                w,
+                h,
+                HISTORY_RANGE_SECS.load(Ordering::Relaxed),
+                is_dark_taskbar(),
+                hover,
+            );
 
             let src = pm.data();
             let mut bgra = vec![0u8; src.len()];
@@ -671,6 +801,7 @@ unsafe extern "system" fn history_wnd_proc(
         }
         WM_DESTROY => {
             HISTORY_HWND.store(0, Ordering::SeqCst);
+            HISTORY_HOVER.store(0, Ordering::Relaxed);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -690,10 +821,13 @@ fn show_history_window() {
 
     let hinst = unsafe { GetModuleHandleW(null()) };
     let cls_w = to_wide_null("KeyBatHistoryWnd");
+    let app_icon = unsafe { LoadIconW(hinst, 1usize as *const u16) };
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(history_wnd_proc),
         hInstance: hinst,
+        hIcon: app_icon,
+        hIconSm: app_icon,
         lpszClassName: cls_w.as_ptr(),
         ..unsafe { zeroed() }
     };
@@ -707,7 +841,7 @@ fn show_history_window() {
             0,
             cls_w.as_ptr(),
             title_w.as_ptr(),
-            WS_OVERLAPPEDWINDOW & !(0x0004_0000) | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            (WS_OVERLAPPEDWINDOW & !0x0004_0000) | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
             220,
             150,
             w,
@@ -722,34 +856,6 @@ fn show_history_window() {
         return;
     }
     HISTORY_HWND.store(hwnd as usize, Ordering::SeqCst);
-
-    // Native lightweight toolbar buttons along bottom edge.
-    let btn_cls = to_wide_null("BUTTON");
-    let buttons = [
-        ("24 Hours", BTN_24H, 20),
-        ("7 Days", BTN_7D, 114),
-        ("Open CSV", BTN_OPEN_CSV, 208),
-        ("Clear History", BTN_CLEAR_HIST, 312),
-    ];
-    for (label, id, x) in buttons {
-        let lw = to_wide_null(label);
-        unsafe {
-            CreateWindowExW(
-                0,
-                btn_cls.as_ptr(),
-                lw.as_ptr(),
-                WS_CHILD | WS_VISIBLE,
-                x,
-                404,
-                88,
-                28,
-                hwnd,
-                id as _,
-                hinst,
-                null(),
-            );
-        }
-    }
     unsafe {
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -769,59 +875,20 @@ fn show_context_menu(hwnd: HWND) {
         return;
     }
 
-    let append_info = |text: String| {
+    let append_info = |id: usize, text: String| {
         let w = to_wide_null(&text);
-        unsafe { AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, w.as_ptr()) };
+        unsafe { AppendMenuW(hmenu, MF_STRING | MF_GRAYED, id, w.as_ptr()) };
     };
 
-    let m_line = if snap.mouse.connected {
-        let pct = snap
-            .mouse
-            .battery
-            .map(|p| format!("{p}%"))
-            .unwrap_or_else(|| "--".into());
-        let prof = snap
-            .mouse
-            .profile
-            .map(|p| format!(" · {}", p.name()))
-            .unwrap_or_default();
-        format!(
-            "G6 HE ({}) — {pct}{}{prof}",
-            snap.mouse.transport.label(),
-            snap.mouse.charging.label()
-        )
-    } else {
-        "G6 HE — Offline".to_string()
-    };
-    append_info(m_line);
-
-    let kb_line = if snap.keyboard.connected {
-        let pct = snap
-            .keyboard
-            .battery
-            .map(|p| format!("{p}%"))
-            .unwrap_or_else(|| "--".into());
-        let mv = snap
-            .keyboard
-            .voltage_mv
-            .map(|v| format!(" · {v} mV"))
-            .unwrap_or_default();
-        format!(
-            "K8 Max ({}) — {pct}{}{mv}",
-            snap.keyboard.transport.label(),
-            snap.keyboard.charging.label()
-        )
-    } else {
-        "K8 Max — Offline".to_string()
-    };
-    append_info(kb_line);
+    append_info(CMD_INFO_MOUSE, format_menu_mouse(&snap));
+    append_info(CMD_INFO_KB, format_menu_kb(&snap));
 
     for bt in &snap.bt_others {
         let pct = bt
             .battery
             .map(|p| format!("{p}%"))
             .unwrap_or_else(|| "Connected".into());
-        append_info(format!("{} — {pct}", bt.name));
+        append_info(0, format!("{} — {pct}", bt.name));
     }
 
     unsafe { AppendMenuW(hmenu, MF_SEPARATOR, 0, null()) };
@@ -855,6 +922,7 @@ fn show_context_menu(hwnd: HWND) {
     let exit_w = to_wide_null("Exit");
     unsafe { AppendMenuW(hmenu, MF_STRING, CMD_EXIT, exit_w.as_ptr()) };
 
+    OPEN_MENU.store(hmenu as usize, Ordering::SeqCst);
     let mut pt: POINT = unsafe { zeroed() };
     unsafe {
         GetCursorPos(&mut pt);
@@ -868,6 +936,7 @@ fn show_context_menu(hwnd: HWND) {
             hwnd,
             null(),
         );
+        OPEN_MENU.store(0, Ordering::SeqCst);
         PostMessageW(hwnd, 0, 0, 0);
         DestroyMenu(hmenu);
     }
@@ -908,6 +977,7 @@ unsafe extern "system" fn wnd_proc(
         WM_DATA_UPDATED => {
             sync_backup_icon(hwnd, false);
             refresh_widget(true);
+            refresh_open_menu_text();
             let hh = HISTORY_HWND.load(Ordering::SeqCst) as HWND;
             if !hh.is_null() {
                 InvalidateRect(hh, null(), 0);
@@ -1080,6 +1150,18 @@ fn main() {
         }
         return;
     }
+    if args.first().map(String::as_str) == Some("--gen-ico") {
+        if let Some(p) = args.get(1) {
+            render::save_app_ico(p);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--gen-ico-png") {
+        if let Some(p) = args.get(1) {
+            let _ = render::render_app_icon(256).save_png(p);
+        }
+        return;
+    }
     if args.first().map(String::as_str) == Some("--preview-history") {
         if let Some(p) = args.get(1) {
             let now = 1_800_000_000u64;
@@ -1098,7 +1180,7 @@ fn main() {
                 history::HistoryEntry { ts: now - 40_000, device: "Sony WH-CH520".into(), transport: "Bluetooth".into(), pct: 85, charging: 0, mv: None, profile: "".into() },
                 history::HistoryEntry { ts: now, device: "Sony WH-CH520".into(), transport: "Bluetooth".into(), pct: 80, charging: 0, mv: None, profile: "".into() },
             ];
-            let pm = history::render_history_with_entries(720, 440, 86_400, true, entries, now);
+            let pm = history::render_history_with_entries(720, 480, 86_400, true, Some(HistoryAction::OpenCsv), entries, now);
             let _ = pm.save_png(p);
         }
         return;
@@ -1210,6 +1292,7 @@ fn main() {
         tray_parent: 0,
         tooltip_hwnd: tooltip_hwnd as usize,
         backup_icon: 0,
+        last_backup_tip: String::new(),
         slots: Vec::new(),
         hovered_slot: None,
         bar_enabled: true,

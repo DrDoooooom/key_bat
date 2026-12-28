@@ -716,3 +716,69 @@ pub fn render_taskbar_strip(snap: &Snapshot, taskbar_h: u32, dark_theme: bool) -
 
     RenderedStrip { pixmap: pm, slots }
 }
+
+/// Renders a crisp multi-resolution app icon tile (used to generate assets/key_bat.ico).
+pub fn render_app_icon(size: u32) -> Pixmap {
+    let mut pm = Pixmap::new(size, size).expect("app icon pixmap");
+    let s = size as f32 / 64.0;
+    // Deep slate rounded square tile with subtle indigo-purple border glow.
+    if let Some(bg) = build_round_rect(2.0 * s, 2.0 * s, 60.0 * s, 60.0 * s, 14.0 * s) {
+        pm.fill_path(&bg, &paint_solid(c_rgba(0x16, 0x1A, 0x24, 255)), FillRule::Winding, Transform::identity(), None);
+        let st = Stroke { width: 2.2 * s, ..Stroke::default() };
+        pm.stroke_path(&bg, &paint_solid(c_rgba(0x98, 0x4D, 0xFF, 210)), &st, Transform::identity(), None);
+    }
+    // Crisp battery shell outline
+    if let Some(body) = build_round_rect(12.0 * s, 21.0 * s, 36.0 * s, 22.0 * s, 4.5 * s) {
+        let st = Stroke { width: 3.0 * s, ..Stroke::default() };
+        pm.stroke_path(&body, &paint_solid(c_rgba(0xE8, 0xEC, 0xF5, 255)), &st, Transform::identity(), None);
+    }
+    // Positive battery cap
+    if let Some(cap) = build_round_rect(49.5 * s, 27.0 * s, 4.0 * s, 10.0 * s, 1.5 * s) {
+        pm.fill_path(&cap, &paint_solid(c_rgba(0xE8, 0xEC, 0xF5, 255)), FillRule::Winding, Transform::identity(), None);
+    }
+    // Gradient-style dual charge bars (K8 blue + G6 purple)
+    if let Some(bar1) = build_round_rect(16.5 * s, 25.5 * s, 12.5 * s, 13.0 * s, 2.2 * s) {
+        pm.fill_path(&bar1, &paint_solid(c_rgba(0x4D, 0xA6, 0xFF, 255)), FillRule::Winding, Transform::identity(), None);
+    }
+    if let Some(bar2) = build_round_rect(31.0 * s, 25.5 * s, 12.5 * s, 13.0 * s, 2.2 * s) {
+        pm.fill_path(&bar2, &paint_solid(c_rgba(0x98, 0x4D, 0xFF, 255)), FillRule::Winding, Transform::identity(), None);
+    }
+    // Mint lightning bolt across center
+    draw_charging_bolt(&mut pm, 30.0 * s, 32.0 * s, 1.9 * s);
+    pm
+}
+
+/// Writes a multi-size PNG-in-ICO file (16, 24, 32, 48, 64, 256 px).
+pub fn save_app_ico(out_path: &str) {
+    let sizes = [16u32, 24, 32, 48, 64, 256];
+    let mut pngs: Vec<(u32, Vec<u8>)> = Vec::with_capacity(sizes.len());
+    for &sz in &sizes {
+        let pm = render_app_icon(sz);
+        if let Ok(bytes) = pm.encode_png() {
+            pngs.push((sz, bytes));
+        }
+    }
+    let mut ico = Vec::new();
+    // ICONDIR header (6 bytes)
+    ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // type = icon
+    ico.extend_from_slice(&(pngs.len() as u16).to_le_bytes());
+
+    let mut offset = 6 + 16 * pngs.len() as u32;
+    for (sz, bytes) in &pngs {
+        let dim_b = if *sz >= 256 { 0u8 } else { *sz as u8 };
+        ico.push(dim_b);
+        ico.push(dim_b);
+        ico.push(0); // color count
+        ico.push(0); // reserved
+        ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+        ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
+        ico.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&offset.to_le_bytes());
+        offset += bytes.len() as u32;
+    }
+    for (_, bytes) in pngs {
+        ico.extend_from_slice(&bytes);
+    }
+    let _ = std::fs::write(out_path, ico);
+}

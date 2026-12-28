@@ -245,6 +245,16 @@ pub fn scan_connected_bt_devices() -> Vec<ConnectedBtDevice> {
         if !upper.starts_with("BTHENUM\\") && !upper.starts_with("BTHLE") {
             continue;
         }
+        // Skip noisy non-battery BT service nodes (COM/AVRCP/GATT meta) to keep PnP scans fast.
+        if upper.contains("00001101-")
+            || upper.contains("0000110C-")
+            || upper.contains("0000110E-")
+            || upper.contains("00001800-")
+            || upper.contains("00001801-")
+            || upper.contains("0000180A-")
+        {
+            continue;
+        }
         let Some(container_id) = prop_guid(dev_info, &dev_data, &DEVPKEY_Device_ContainerId) else {
             continue;
         };

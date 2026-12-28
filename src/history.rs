@@ -267,11 +267,41 @@ fn device_accent(name: &str) -> Color {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryAction {
+    Range24h,
+    Range7d,
+    OpenCsv,
+    ClearHistory,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoryButton {
+    pub action: HistoryAction,
+    pub label: &'static str,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+pub fn history_buttons(width: u32, height: u32) -> Vec<HistoryButton> {
+    let by = height as f32 - 42.0;
+    let bh = 28.0;
+    vec![
+        HistoryButton { action: HistoryAction::Range24h, label: "24 Hours", x: 20.0, y: by, w: 86.0, h: bh },
+        HistoryButton { action: HistoryAction::Range7d, label: "7 Days", x: 114.0, y: by, w: 76.0, h: bh },
+        HistoryButton { action: HistoryAction::OpenCsv, label: "Open CSV", x: width as f32 - 210.0, y: by, w: 88.0, h: bh },
+        HistoryButton { action: HistoryAction::ClearHistory, label: "Clear", x: width as f32 - 112.0, y: by, w: 92.0, h: bh },
+    ]
+}
+
 pub fn render_history_with_entries(
     width: u32,
     height: u32,
     range_secs: u64,
     dark: bool,
+    hovered: Option<HistoryAction>,
     entries: Vec<HistoryEntry>,
     now: u64,
 ) -> Pixmap {
@@ -497,12 +527,12 @@ pub fn render_history_with_entries(
             // Crisp line segments colored by active profile (or mint when charging).
             for win in pts.windows(2) {
                 let (x0, y0, ch0, col0) = win[0];
-                let (x1, y1, ch1, _) = win[1];
+                let (x1, y1, _ch1, _) = win[1];
                 let mut pb = PathBuilder::new();
                 pb.move_to(x0, y0);
                 pb.line_to(x1, y1);
                 if let Some(seg) = pb.finish() {
-                    let seg_col = if ch0 != 0 || ch1 != 0 {
+                    let seg_col = if ch0 != 0 {
                         c_rgba(0x3D, 0xE6, 0x9A, 255)
                     } else {
                         col0
@@ -533,10 +563,55 @@ pub fn render_history_with_entries(
         y += card_h + gap;
     }
 
+    // Sleek custom anti-aliased pill buttons along bottom bar (replaces classic grey Win32 BUTTONs).
+    for b in history_buttons(width, height) {
+        let is_active = (b.action == HistoryAction::Range24h && range_secs <= 86_400)
+            || (b.action == HistoryAction::Range7d && range_secs > 86_400);
+        let is_hover = hovered == Some(b.action);
+        let is_danger = b.action == HistoryAction::ClearHistory;
+
+        let (fill, stroke, txt_col) = if is_active {
+            let f = if is_hover {
+                c_rgba(0x4F, 0x92, 0xFF, 255)
+            } else {
+                c_rgba(0x3B, 0x82, 0xF6, 255)
+            };
+            (f, c_rgba(0x60, 0xA5, 0xFA, 255), (0xFF, 0xFF, 0xFF))
+        } else if is_danger && is_hover {
+            (c_rgba(0x4B, 0x1D, 0x24, 255), c_rgba(0xF5, 0x42, 0x42, 220), (0xFF, 0x8A, 0x8A))
+        } else if is_hover {
+            if dark {
+                (c_rgba(0x2D, 0x35, 0x45, 255), c_rgba(0x52, 0x5E, 0x76, 255), (0xF5, 0xF7, 0xFA))
+            } else {
+                (c_rgba(0xE2, 0xE8, 0xF0, 255), c_rgba(0xB0, 0xBB, 0xCC, 255), (0x18, 0x1C, 0x24))
+            }
+        } else if dark {
+            (c_rgba(0x21, 0x26, 0x32, 255), c_rgba(0x38, 0x41, 0x52, 255), (0xD6, 0xDC, 0xE6))
+        } else {
+            (c_rgba(0xFF, 0xFF, 0xFF, 255), c_rgba(0xCC, 0xD3, 0xE0, 255), (0x24, 0x2A, 0x36))
+        };
+
+        if let Some(p) = rr_path(b.x, b.y, b.w, b.h, 8.0) {
+            pm.fill_path(&p, &paint_solid(fill), FillRule::Winding, Transform::identity(), None);
+            let st = Stroke { width: 1.0, ..Stroke::default() };
+            pm.stroke_path(&p, &paint_solid(stroke), &st, Transform::identity(), None);
+        }
+        let approx_w = b.label.len() as f32 * 5.8;
+        let tx = b.x + (b.w - approx_w) * 0.5;
+        let ty = b.y + 6.5;
+        draw_text_at(&mut pm, tx, ty, b.label, 11.8, txt_col);
+    }
+
     pm
 }
 
-pub fn render_history_window(width: u32, height: u32, range_secs: u64, dark: bool) -> Pixmap {
+pub fn render_history_window(
+    width: u32,
+    height: u32,
+    range_secs: u64,
+    dark: bool,
+    hovered: Option<HistoryAction>,
+) -> Pixmap {
     let entries = load_history(range_secs);
-    render_history_with_entries(width, height, range_secs, dark, entries, now_unix())
+    render_history_with_entries(width, height, range_secs, dark, hovered, entries, now_unix())
 }
