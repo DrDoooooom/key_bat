@@ -12,6 +12,8 @@ extern "system" {
 static HAS_BACKUP: AtomicBool = AtomicBool::new(false);
 const BACKUP_BOOT_PREFIX: &str = "# boot_epoch=";
 const CSV_HEADER: &str = "unix_ts,device,transport,pct,charging,mv,profile";
+const HEARTBEAT_INTERVAL_SECS: u64 = 30 * 60;
+const GAP_BREAK_SECS: u64 = 90 * 60;
 
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
@@ -306,6 +308,9 @@ impl HistoryLogger {
                     true
                 } else if prev.transport != transport && dt >= 60 {
                     true
+                } else if dt >= HEARTBEAT_INTERVAL_SECS {
+                    // Periodic keepalive while PC is awake so real shutdown/sleep gaps stand out clearly.
+                    true
                 } else {
                     dp >= 1 && dt >= MIN_SAMPLE_INTERVAL_SECS
                 }
@@ -490,7 +495,12 @@ fn transport_color(tr: &str, base: Color) -> Color {
     }
 }
 
-/// Computes per-transport discharging drain rates (%/h) from contiguous same-transport spans.
+fn is_gap_secs(prev_ts: u64, next_ts: u64) -> bool {
+    next_ts.saturating_sub(prev_ts) > GAP_BREAK_SECS
+}
+
+/// Computes per-transport discharging drain rates (%/h) from contiguous same-transport spans,
+/// breaking sessions on offline/shutdown gaps and using net start->end drain to ignore RGB bounce.
 fn transport_drain_summary(entries: &[HistoryEntry]) -> Option<String> {
     if entries.len() < 2 {
         return None;
@@ -500,24 +510,48 @@ fn transport_drain_summary(entries: &[HistoryEntry]) -> Option<String> {
         return Some("Charging".to_string());
     }
     let mut totals: HashMap<&'static str, (f32, f32)> = HashMap::new(); // (dp, dt_h)
-    for win in entries.windows(2) {
-        let a = &win[0];
-        let b = &win[1];
-        if a.charging != 0 || b.charging != 0 {
-            continue;
-        }
-        let tr_a = short_transport(&a.transport);
-        let tr_b = short_transport(&b.transport);
-        if tr_a != tr_b || tr_a == "USB" || tr_a == "?" {
-            continue;
-        }
-        let dt_h = b.ts.saturating_sub(a.ts) as f32 / 3600.0;
-        let dp = a.pct as f32 - b.pct as f32;
-        if dt_h >= 0.05 && dp >= 0.0 {
-            let e = totals.entry(tr_a).or_insert((0.0, 0.0));
+    let mut sess: Option<(&'static str, u64, u8, u64, u8)> = None;
+
+    let flush_sess = |s: (&'static str, u64, u8, u64, u8), map: &mut HashMap<&'static str, (f32, f32)>| {
+        let (tr, t0, p0, t1, p1) = s;
+        let dt_h = t1.saturating_sub(t0) as f32 / 3600.0;
+        let dp = p0 as f32 - p1 as f32;
+        if dt_h >= 0.25 && dp > 0.0 {
+            let e = map.entry(tr).or_insert((0.0, 0.0));
             e.0 += dp;
             e.1 += dt_h;
         }
+    };
+
+    for e in entries {
+        if e.charging != 0 {
+            if let Some(s) = sess.take() {
+                flush_sess(s, &mut totals);
+            }
+            continue;
+        }
+        let tr = short_transport(&e.transport);
+        if tr == "USB" || tr == "?" {
+            if let Some(s) = sess.take() {
+                flush_sess(s, &mut totals);
+            }
+            continue;
+        }
+        match sess {
+            Some((cur_tr, t0, p0, t1, _)) if cur_tr == tr && !is_gap_secs(t1, e.ts) => {
+                sess = Some((cur_tr, t0, p0, e.ts, e.pct));
+            }
+            Some(s) => {
+                flush_sess(s, &mut totals);
+                sess = Some((tr, e.ts, e.pct, e.ts, e.pct));
+            }
+            None => {
+                sess = Some((tr, e.ts, e.pct, e.ts, e.pct));
+            }
+        }
+    }
+    if let Some(s) = sess.take() {
+        flush_sess(s, &mut totals);
     }
 
     let mut parts: Vec<String> = Vec::new();
@@ -547,7 +581,18 @@ fn estimate_drain(entries: &[HistoryEntry]) -> Option<String> {
     if end.charging != 0 {
         return Some("Charging".to_string());
     }
-    let start = entries.iter().rev().skip(1).find(|e| e.charging == 0 && e.pct >= end.pct)?;
+    let mut start: Option<&HistoryEntry> = None;
+    let mut prev_ts = end.ts;
+    for e in entries.iter().rev().skip(1) {
+        if is_gap_secs(e.ts, prev_ts) || e.charging != 0 {
+            break;
+        }
+        prev_ts = e.ts;
+        if e.pct >= end.pct {
+            start = Some(e);
+        }
+    }
+    let start = start?;
     let dt_h = (end.ts.saturating_sub(start.ts)) as f32 / 3600.0;
     let dp = start.pct.saturating_sub(end.pct) as f32;
     if dt_h < 0.2 || dp < 1.0 {
@@ -893,9 +938,9 @@ pub fn render_history_with_hover(
             }
         }
 
-        // Plot points (carrying short transport tag for span pills!).
+        // Plot points (carrying timestamp to break lines/fills/pills across offline/shutdown gaps).
         let span = (range_secs as f32).max(1.0);
-        let pts: Vec<(f32, f32, u8, Color, &'static str)> = list
+        let pts: Vec<(f32, f32, u8, Color, &'static str, u64)> = list
             .iter()
             .map(|e| {
                 let tx = ((e.ts.saturating_sub(t_min)) as f32 / span).clamp(0.0, 1.0);
@@ -909,15 +954,18 @@ pub fn render_history_with_hover(
                 } else {
                     transport_color(&e.transport, device_accent(name))
                 };
-                (px, py, e.charging, col, tr_tag)
+                (px, py, e.charging, col, tr_tag, e.ts)
             })
             .collect();
 
         if pts.len() >= 2 {
-            // Soft area fill per segment.
+            // Soft area fill per connected segment (leave shutdown/offline gaps blank).
             for win in pts.windows(2) {
-                let (x0, y0, _, col0, _) = win[0];
-                let (x1, y1, _, _, _) = win[1];
+                let (x0, y0, _, col0, _, t0) = win[0];
+                let (x1, y1, _, _, _, t1) = win[1];
+                if is_gap_secs(t0, t1) {
+                    continue;
+                }
                 let mut area = PathBuilder::new();
                 area.move_to(x0, gy + gh);
                 area.line_to(x0, y0);
@@ -933,8 +981,11 @@ pub fn render_history_with_hover(
 
             // Crisp line segments colored by active profile (G6 HE) or transport (K8 Max / others).
             for win in pts.windows(2) {
-                let (x0, y0, ch0, col0, _) = win[0];
-                let (x1, y1, _ch1, _, _) = win[1];
+                let (x0, y0, ch0, col0, _, t0) = win[0];
+                let (x1, y1, _ch1, _, _, t1) = win[1];
+                if is_gap_secs(t0, t1) {
+                    continue;
+                }
                 let mut pb = PathBuilder::new();
                 pb.move_to(x0, y0);
                 pb.line_to(x1, y1);
@@ -954,12 +1005,16 @@ pub fn render_history_with_hover(
                 }
             }
 
-            // Contiguous transport span pills inside plot (e.g. `2.4G`, `BT`, `USB`) when wide enough.
+            // Contiguous transport span pills inside plot, broken at offline/shutdown gaps.
             let mut i = 0usize;
             while i < pts.len() - 1 {
+                if is_gap_secs(pts[i].5, pts[i + 1].5) {
+                    i += 1;
+                    continue;
+                }
                 let tag = pts[i].4;
                 let mut j = i + 1;
-                while j < pts.len() - 1 && pts[j].4 == tag {
+                while j < pts.len() - 1 && pts[j].4 == tag && !is_gap_secs(pts[j].5, pts[j + 1].5) {
                     j += 1;
                 }
                 let x_start = pts[i].0;
@@ -988,13 +1043,24 @@ pub fn render_history_with_hover(
             }
 
             if is_g6 {
-                for &(px, py, _, col, _) in &pts {
+                for &(px, py, _, col, _, _) in &pts {
                     draw_dot(&mut pm, px, py, 2.5, col);
+                }
+            } else {
+                // Draw subtle endpoint dots around offline gaps so isolated/end samples remain visible.
+                for idx in 0..pts.len() {
+                    let gap_before = idx == 0 || is_gap_secs(pts[idx - 1].5, pts[idx].5);
+                    let gap_after = idx + 1 == pts.len() || is_gap_secs(pts[idx].5, pts[idx + 1].5);
+                    if gap_before && gap_after {
+                        draw_dot(&mut pm, pts[idx].0, pts[idx].1, 3.0, pts[idx].3);
+                    } else if gap_after && idx + 1 < pts.len() {
+                        draw_dot(&mut pm, pts[idx].0, pts[idx].1, 2.4, pts[idx].3);
+                    }
                 }
             }
         }
 
-        if let Some(&(lx, ly, _, lcol, _)) = pts.last() {
+        if let Some(&(lx, ly, _, lcol, _, _)) = pts.last() {
             draw_dot(&mut pm, lx, ly, 4.2, card_bg);
             draw_dot(&mut pm, lx, ly, 3.2, lcol);
         }
@@ -1002,7 +1068,7 @@ pub fn render_history_with_hover(
         // Crosshair + highlighted point + deferred tooltip pill when hovering a sample on this card.
         if let Some((h_dev, h_idx)) = hover_sample {
             if h_dev == dev_idx {
-                if let (Some(e), Some(&(hx, hy, _, hcol, _))) = (list.get(h_idx), pts.get(h_idx)) {
+                if let (Some(e), Some(&(hx, hy, _, hcol, _, _))) = (list.get(h_idx), pts.get(h_idx)) {
                     let mut pb = PathBuilder::new();
                     pb.move_to(hx, gy);
                     pb.line_to(hx, gy + gh);
@@ -1210,9 +1276,11 @@ mod tests {
     fn transport_drain_summary_separates_24g_and_bt() {
         let entries = vec![
             mk(0, "2.4 GHz", 100, 0),
-            mk(7200, "2.4 GHz", 96, 0), // 2%/h on 2.4G
-            mk(7260, "Bluetooth", 96, 0),
-            mk(14460, "Bluetooth", 94, 0), // 1%/h on BT
+            mk(1800, "2.4 GHz", 99, 0),
+            mk(3600, "2.4 GHz", 98, 0), // 2%/h on 2.4G
+            mk(3660, "Bluetooth", 98, 0),
+            mk(5460, "Bluetooth", 97, 0),
+            mk(7260, "Bluetooth", 97, 0), // 1%/h on BT
         ];
         let summary = transport_drain_summary(&entries).unwrap();
         assert!(summary.contains("2.4G: 2.0%/h"), "got: {summary}");
@@ -1220,6 +1288,23 @@ mod tests {
 
         let chg = vec![mk(0, "2.4 GHz", 90, 0), mk(3600, "USB", 90, 1)];
         assert_eq!(transport_drain_summary(&chg).as_deref(), Some("Charging"));
+    }
+
+    #[test]
+    fn offline_gap_breaks_drain_and_ignores_bounce() {
+        // Real K8 Max style bounce (85 -> 86 -> 84 -> 85 -> 84) followed by 20h PC shutdown.
+        let entries = vec![
+            mk(0, "2.4 GHz", 85, 0),
+            mk(1500, "2.4 GHz", 86, 0),
+            mk(2000, "2.4 GHz", 84, 0),
+            mk(2500, "2.4 GHz", 86, 0),
+            mk(3600, "2.4 GHz", 84, 0), // net 1% / 1h = 1.0%/h (not inflated!)
+            mk(3600 + 73_000, "2.4 GHz", 85, 0), // 20h shutdown gap
+        ];
+        assert!(is_gap_secs(3600, 3600 + 73_000));
+        assert!(!is_gap_secs(0, 3600));
+        let summary = transport_drain_summary(&entries).unwrap();
+        assert!(summary.contains("2.4G: 1.0%/h"), "got: {summary}");
     }
 
     #[test]
