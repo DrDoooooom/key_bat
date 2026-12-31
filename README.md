@@ -32,12 +32,13 @@
   - Parented inside `Shell_TrayWnd` (`WS_CHILD` + `UpdateLayeredWindow`) with anti-aliased `tiny-skia` vectors and Windows' native `Segoe UI Semibold` font (drops the 974 KB TTF buffer right after caching digits)
   - Shows **only connected devices** and auto-hides when none are connected or during D3D fullscreen games / presentation mode
   - Stays visible when opening the Start Menu or taskbar flyouts
-  - Right-click or left-click menu (opens above the taskbar, updates open profile row live via `ModifyMenuW`): status summary, **Refresh Now**, **Battery History…**, **Open Keychron Launcher**, **Show Taskbar Widget**, **Start with Windows** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, zero UAC), **Exit**
+  - Right-click or left-click menu (opens above the taskbar, updates open profile row live via `ModifyMenuW`): status summary, **Refresh Now**, **Battery History…**, **Open Keychron Launcher**, **Check for Updates**, **Show Taskbar Widget**, **Start with Windows** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, zero UAC), **Exit**
+  - **Low-battery Windows notifications** (default `20%`, once per discharge cycle, configurable or disabled via `config.ini`, suppressed during fullscreen games)
 - **Battery History**
-  - Append-only CSV at `%LOCALAPPDATA%\KeyBatMonitor\history.csv` (10-minute batched flush, `±1%` / 5-min deadband, 3-sample median smoothing for K8 Max RGB-load sag, auto-pruned at `> 64 KB` to last 30 days / 2000 rows)
-  - On-demand native chart window (`24 Hours` / `7 Days`, red-tinted **`Clear Log` → `Undo Clear`**, **`Open CSV`** on far right, `Esc` to close; no background window or rendering while closed)
+  - Append-only CSV at `%LOCALAPPDATA%\KeyBatMonitor\history.csv` (10-minute batched flush, `±1%` / 5-min deadband, 30-min awake heartbeat, 3-sample median smoothing for K8 Max RGB-load sag, auto-pruned at `> 64 KB` to last 30 days / 2000 rows)
+  - On-demand native chart window (**`24 Hours` / `7 Days` / `30 Days`**, red-tinted **`Clear Log` → `Undo Clear`**, **`Open CSV`** on far right, `Esc` to close; no background window or rendering while closed)
   - Clearing saves a temporary disk backup (`history.backup.csv`) tagged with the current Windows boot session — **`Undo Clear`** restores and merges any new rows until reboot/restart, then auto-deletes it (0 extra RAM)
-  - **Per-profile colored curve segments** on G6 HE, **`2.4G` / `BT` / `USB` span pills**, **per-transport drain rates** (`%/h` and estimated hours left), and **hover crosshair tooltip** (exact `%` / `CHG` / `FULL`, transport, `mV`, profile, and relative age)
+  - **Per-profile colored curve segments** on G6 HE, **`2.4G` / `BT` / `USB` span pills**, **shutdown/sleep gap breaks** with `"Asleep / Off"` label, **`Full <age> ago`** header stat, **accurate session drain rates** (`%/h` and estimated hours left), and **hover crosshair tooltips** (exact `%` / `CHG` / `FULL`, transport, `mV`, profile, **local clock timestamp**, and relative age)
 
 <p align="center">
   <img src="docs/history_preview.png" alt="key_bat Battery History window preview" />
@@ -49,7 +50,7 @@
 
 | Metric | Measured Value |
 |---|---|
-| Release binary (w/ embedded multi-res `.ico`) | `~955 KB` (`977,920 B`, `v0.1.1`) |
+| Release binary (w/ embedded multi-res `.ico`) | `~1.02 MB` (`1,066,496 B`, `v0.2.0`) |
 | Private RAM (cold / after opening History) | `3.70 MB` / `6.51 MB` (plateaued, `0.00 MB` drift) |
 | Idle CPU (11 s sample across 10 s poll) | `0.00%` (`CpuDelta = 0.0000 s`) |
 | Handle leak check (21 s, 2 poll cycles) | `227 → 227` (`0` leaked) |
@@ -131,6 +132,15 @@ No config file is required. To customize G6 HE profile names/colors or override 
 ```ini
 # Override Start Menu shortcut auto-detection (path to .lnk/.exe or URL)
 # launcher = https://launcher.keychron.com/
+
+# Low-battery balloon alert threshold (1-50, or 0/off to disable; default: 20)
+# low_battery_warn = 20
+
+# Hide specific Bluetooth devices by case-insensitive substring (comma-separated)
+# ignore_bt = Xbox Controller, Soundbar
+
+# Reorder taskbar strip slots (kb, mouse, bt)
+# order = kb, mouse, bt
 
 # Customize G6 HE profile names and hex colors (raw HID index -> Name|#RRGGBB)
 profile_0 = DDM|#984DFF

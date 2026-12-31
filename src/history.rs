@@ -5,8 +5,70 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SystemTimeW {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
 extern "system" {
     fn GetTickCount64() -> u64;
+    fn FileTimeToLocalFileTime(ft: *const FileTime, local_ft: *mut FileTime) -> i32;
+    fn FileTimeToSystemTime(ft: *const FileTime, st: *mut SystemTimeW) -> i32;
+}
+
+fn format_local_clock(unix_ts: u64) -> Option<String> {
+    let ticks = unix_ts
+        .checked_mul(10_000_000)?
+        .checked_add(116_444_736_000_000_000)?;
+    let ft = FileTime {
+        low: ticks as u32,
+        high: (ticks >> 32) as u32,
+    };
+    let mut local = FileTime { low: 0, high: 0 };
+    let mut st = SystemTimeW::default();
+    if unsafe { FileTimeToLocalFileTime(&ft, &mut local) } == 0 {
+        return None;
+    }
+    if unsafe { FileTimeToSystemTime(&local, &mut st) } == 0 {
+        return None;
+    }
+    let mon = match st.month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => return None,
+    };
+    let (h12, ampm) = match st.hour {
+        0 => (12, "AM"),
+        1..=11 => (st.hour, "AM"),
+        12 => (12, "PM"),
+        _ => (st.hour - 12, "PM"),
+    };
+    Some(format!("{mon} {}, {h12:02}:{:02} {ampm}", st.day, st.minute))
 }
 
 static HAS_BACKUP: AtomicBool = AtomicBool::new(false);
@@ -381,6 +443,19 @@ pub fn load_history(range_secs: u64) -> Vec<HistoryEntry> {
     out
 }
 
+pub fn load_last_full_map() -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    for e in load_history(MAX_HISTORY_AGE_SECS) {
+        if e.charging == 2 || e.pct >= 100 {
+            let entry = out.entry(e.device).or_insert(0);
+            if e.ts > *entry {
+                *entry = e.ts;
+            }
+        }
+    }
+    out
+}
+
 pub fn clear_history() {
     let Some(path) = history_csv_path() else {
         return;
@@ -623,6 +698,7 @@ fn device_accent(name: &str) -> Color {
 pub enum HistoryAction {
     Range24h,
     Range7d,
+    Range30d,
     OpenCsv,
     ClearHistory,
     UndoClear,
@@ -648,8 +724,9 @@ pub fn history_buttons(width: u32, height: u32) -> Vec<HistoryButton> {
         HistoryButton { action: HistoryAction::ClearHistory, label: "Clear Log", x: w - 210.0, y: by, w: 94.0, h: bh }
     };
     vec![
-        HistoryButton { action: HistoryAction::Range24h, label: "24 Hours", x: 20.0, y: by, w: 86.0, h: bh },
-        HistoryButton { action: HistoryAction::Range7d, label: "7 Days", x: 114.0, y: by, w: 76.0, h: bh },
+        HistoryButton { action: HistoryAction::Range24h, label: "24 Hours", x: 20.0, y: by, w: 82.0, h: bh },
+        HistoryButton { action: HistoryAction::Range7d, label: "7 Days", x: 108.0, y: by, w: 70.0, h: bh },
+        HistoryButton { action: HistoryAction::Range30d, label: "30 Days", x: 184.0, y: by, w: 76.0, h: bh },
         clear_or_undo,
         HistoryButton { action: HistoryAction::OpenCsv, label: "Open CSV", x: w - 108.0, y: by, w: 88.0, h: bh },
     ]
@@ -752,6 +829,7 @@ pub fn render_history_with_hover(
     hovered: Option<HistoryAction>,
     hover_sample: Option<(usize, usize)>,
     entries: Vec<HistoryEntry>,
+    last_full_map: &HashMap<String, u64>,
     now: u64,
 ) -> Pixmap {
     let mut pm = Pixmap::new(width.max(360), height.max(260)).expect("history pixmap");
@@ -792,14 +870,22 @@ pub fn render_history_with_hover(
 
     // Header bar
     draw_text_at(&mut pm, pad, 14.0, "Battery History", 19.0, text_main);
-    let badge_text = if range_secs <= 86_400 { "Last 24h" } else { "Last 7d" };
-    if let Some(badge) = rr_path(pad + 148.0, 16.0, 68.0, 22.0, 11.0) {
+    let badge_text = if range_secs <= 86_400 {
+        "Last 24h"
+    } else if range_secs <= 7 * 86_400 {
+        "Last 7d"
+    } else {
+        "Last 30d"
+    };
+    let btw = measure_text_width(badge_text, 11.5);
+    let bw = btw + 22.0;
+    if let Some(badge) = rr_path(pad + 148.0, 16.0, bw, 22.0, 11.0) {
         let bf = if dark { c_rgba(0x28, 0x30, 0x3F, 255) } else { c_rgba(0xE4, 0xE9, 0xF2, 255) };
         pm.fill_path(&badge, &paint_solid(bf), FillRule::Winding, Transform::identity(), None);
         let st = Stroke { width: 1.0, ..Stroke::default() };
         pm.stroke_path(&badge, &paint_solid(border), &st, Transform::identity(), None);
     }
-    draw_text_at(&mut pm, pad + 160.0, 19.0, badge_text, 11.5, text_dim);
+    draw_text_at(&mut pm, pad + 159.0, 19.0, badge_text, 11.5, text_dim);
 
     let mut order: Vec<String> = Vec::new();
     let mut grouped: HashMap<String, Vec<HistoryEntry>> = HashMap::new();
@@ -880,6 +966,17 @@ pub fn render_history_with_hover(
             format!("{name}   {}%  ·  {}", last.pct, last.transport)
         };
         draw_text_at(&mut pm, pad + 28.0, y + 9.5, &title, 13.0, text_main);
+        if last.charging == 0 {
+            if let Some(&full_ts) = last_full_map.get(name) {
+                let title_w = measure_text_width(&title, 13.0);
+                let full_lbl = format!("Full {}", format_relative_age(full_ts, now));
+                let fx = pad + 28.0 + title_w + 12.0;
+                let fw = measure_text_width(&full_lbl, 10.2);
+                if fx + fw < w - pad - 220.0 {
+                    draw_text_at(&mut pm, fx, y + 12.0, &full_lbl, 10.2, text_dim);
+                }
+            }
+        }
 
         if is_g6 {
             // Dynamically lay out configured profile legend right-aligned on the G6 HE header.
@@ -916,11 +1013,13 @@ pub fn render_history_with_hover(
             draw_text_at(&mut pm, pad + 11.0, ly - 6.0, lbl, 10.0, text_dim);
         }
 
-        // X-axis labels + per-transport drain summary centered between -12h and Now for G6 HE.
+        // X-axis labels + per-transport drain summary centered between midpoint and Now for G6 HE.
         let (t_left, t_mid) = if range_secs <= 86_400 {
             ("-24h", "-12h")
-        } else {
+        } else if range_secs <= 7 * 86_400 {
             ("-7d", "-3.5d")
+        } else {
+            ("-30d", "-15d")
         };
         let axis_y = gy + gh + 5.0;
         draw_text_at(&mut pm, gx, axis_y, t_left, 10.0, text_dim);
@@ -984,6 +1083,31 @@ pub fn render_history_with_hover(
                 let (x0, y0, ch0, col0, _, t0) = win[0];
                 let (x1, y1, _ch1, _, _, t1) = win[1];
                 if is_gap_secs(t0, t1) {
+                    let gap_w = x1 - x0;
+                    if gap_w >= 82.0 {
+                        let lbl = "Asleep / Off";
+                        let tw = measure_text_width(lbl, 9.4);
+                        let pw = tw + 14.0;
+                        let ph = 16.0;
+                        let px = x0 + (gap_w - pw) * 0.5;
+                        let py = gy + (gh - ph) * 0.5;
+                        if let Some(pill) = rr_path(px, py, pw, ph, 5.0) {
+                            let pf = if dark {
+                                c_rgba(0x16, 0x1A, 0x23, 210)
+                            } else {
+                                c_rgba(0xEB, 0xEF, 0xF6, 225)
+                            };
+                            let pb_c = if dark {
+                                c_rgba(0x36, 0x3E, 0x4E, 170)
+                            } else {
+                                c_rgba(0xC5, 0xCD, 0xDB, 200)
+                            };
+                            pm.fill_path(&pill, &paint_solid(pf), FillRule::Winding, Transform::identity(), None);
+                            let st = Stroke { width: 0.9, ..Stroke::default() };
+                            pm.stroke_path(&pill, &paint_solid(pb_c), &st, Transform::identity(), None);
+                            draw_text_at(&mut pm, px + 7.0, py + 2.8, lbl, 9.4, text_dim);
+                        }
+                    }
                     continue;
                 }
                 let mut pb = PathBuilder::new();
@@ -1109,10 +1233,13 @@ pub fn render_history_with_hover(
                         }
                     };
                     let age = format_relative_age(e.ts, now);
+                    let time_lbl = format_local_clock(e.ts)
+                        .map(|clk| format!("{clk} · {age}"))
+                        .unwrap_or(age);
                     let sub = if is_g6 && !e.profile.is_empty() {
-                        format!("{} · {age}", e.profile)
+                        format!("{} · {time_lbl}", e.profile)
                     } else {
-                        age
+                        time_lbl
                     };
                     deferred_tooltip = Some((hx, hy, gx, gy, gw, gh, hcol, head, sub));
                 }
@@ -1155,7 +1282,8 @@ pub fn render_history_with_hover(
     // Sleek custom anti-aliased pill buttons along bottom bar (replaces classic grey Win32 BUTTONs).
     for b in history_buttons(width, height) {
         let is_active = (b.action == HistoryAction::Range24h && range_secs <= 86_400)
-            || (b.action == HistoryAction::Range7d && range_secs > 86_400);
+            || (b.action == HistoryAction::Range7d && range_secs > 86_400 && range_secs <= 7 * 86_400)
+            || (b.action == HistoryAction::Range30d && range_secs > 7 * 86_400);
         let is_hover = hovered == Some(b.action);
         let is_danger = b.action == HistoryAction::ClearHistory;
         let is_undo = b.action == HistoryAction::UndoClear;
@@ -1217,9 +1345,10 @@ pub fn render_history_window(
     hovered: Option<HistoryAction>,
     hover_sample: Option<(usize, usize)>,
     entries: Vec<HistoryEntry>,
+    last_full_map: &HashMap<String, u64>,
     now: u64,
 ) -> Pixmap {
-    render_history_with_hover(width, height, range_secs, dark, hovered, hover_sample, entries, now)
+    render_history_with_hover(width, height, range_secs, dark, hovered, hover_sample, entries, last_full_map, now)
 }
 
 #[cfg(test)]
@@ -1340,5 +1469,11 @@ mod tests {
         assert_eq!(lines[1], "10,K8 Max,2.4 GHz,90,0,4020,");
         assert_eq!(lines[2], "20,G6 HE,2.4 GHz,93,0,,DDM");
         assert_eq!(lines[3], "30,K8 Max,2.4 GHz,88,0,4010,");
+    }
+
+    #[test]
+    fn local_clock_formats_valid_timestamp() {
+        let s = format_local_clock(1_798_554_000).expect("clock format");
+        assert!(s.contains(':') && (s.ends_with("AM") || s.ends_with("PM")), "got: {s}");
     }
 }

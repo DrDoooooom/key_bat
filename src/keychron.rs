@@ -648,7 +648,7 @@ fn worker_loop<F>(
 
             let bt_others: Vec<BtDeviceState> = bt_cache
                 .iter()
-                .filter(|d| !is_g6_he_bt(d) && !is_k8_max_bt(d))
+                .filter(|d| !is_g6_he_bt(d) && !is_k8_max_bt(d) && !crate::config::is_bt_ignored(&d.name))
                 .map(|d| BtDeviceState {
                     key: d.container_id.clone(),
                     name: d.name.clone(),

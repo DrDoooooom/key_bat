@@ -9,10 +9,20 @@ pub struct ProfileEntry {
     pub rgb: (u8, u8, u8),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripKind {
+    Keyboard,
+    Mouse,
+    Bt,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppConfig {
     pub launcher: Option<String>,
     pub profiles: Vec<ProfileEntry>,
+    pub low_battery_warn: Option<u8>,
+    pub ignore_bt: Vec<String>,
+    pub order: Vec<StripKind>,
 }
 
 const DEFAULT_PROFILES: [(u8, &str, (u8, u8, u8)); 4] = [
@@ -21,6 +31,27 @@ const DEFAULT_PROFILES: [(u8, &str, (u8, u8, u8)); 4] = [
     (2, "Profile 3", (0xFF, 0xD1, 0x2E)), // #FFD12E
     (3, "Profile 4", (0x0D, 0x99, 0xFF)), // #0D99FF
 ];
+
+const DEFAULT_ORDER: [StripKind; 3] = [StripKind::Keyboard, StripKind::Mouse, StripKind::Bt];
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            launcher: None,
+            profiles: DEFAULT_PROFILES
+                .iter()
+                .map(|&(idx, name, rgb)| ProfileEntry {
+                    idx,
+                    name: name.to_string(),
+                    rgb,
+                })
+                .collect(),
+            low_battery_warn: Some(20),
+            ignore_bt: Vec::new(),
+            order: DEFAULT_ORDER.to_vec(),
+        }
+    }
+}
 
 pub fn config_ini_path() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
@@ -47,18 +78,31 @@ fn default_profile(idx: u8) -> (String, (u8, u8, u8)) {
     (format!("Profile {}", idx.saturating_add(1)), (0xD0, 0xD0, 0xD0))
 }
 
+fn parse_order(val: &str) -> Vec<StripKind> {
+    let mut out = Vec::new();
+    for tok in val.split(',') {
+        let kind = match tok.trim().to_ascii_lowercase().as_str() {
+            "kb" | "keyboard" | "k8" => Some(StripKind::Keyboard),
+            "mouse" | "g6" => Some(StripKind::Mouse),
+            "bt" | "bluetooth" => Some(StripKind::Bt),
+            _ => None,
+        };
+        if let Some(k) = kind {
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+    }
+    for k in DEFAULT_ORDER {
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    out
+}
+
 pub fn parse_config(text: &str) -> AppConfig {
-    let mut cfg = AppConfig {
-        launcher: None,
-        profiles: DEFAULT_PROFILES
-            .iter()
-            .map(|&(idx, name, rgb)| ProfileEntry {
-                idx,
-                name: name.to_string(),
-                rgb,
-            })
-            .collect(),
-    };
+    let mut cfg = AppConfig::default();
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -76,6 +120,30 @@ pub fn parse_config(text: &str) -> AppConfig {
 
         if key == "launcher" {
             cfg.launcher = Some(val.to_string());
+            continue;
+        }
+
+        if key == "low_battery_warn" {
+            let low = val.to_ascii_lowercase();
+            if matches!(low.as_str(), "0" | "off" | "false" | "none") {
+                cfg.low_battery_warn = None;
+            } else if let Ok(pct) = val.parse::<u8>() {
+                cfg.low_battery_warn = Some(pct.clamp(1, 50));
+            }
+            continue;
+        }
+
+        if key == "ignore_bt" {
+            cfg.ignore_bt = val
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            continue;
+        }
+
+        if key == "order" {
+            cfg.order = parse_order(val);
             continue;
         }
 
@@ -123,6 +191,23 @@ pub fn get() -> &'static AppConfig {
 
 pub fn launcher_override() -> Option<&'static str> {
     get().launcher.as_deref()
+}
+
+pub fn low_battery_warn() -> Option<u8> {
+    get().low_battery_warn
+}
+
+pub fn is_bt_ignored(name: &str) -> bool {
+    let patterns = &get().ignore_bt;
+    if patterns.is_empty() {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    patterns.iter().any(|p| lower.contains(p.as_str()))
+}
+
+pub fn strip_order() -> &'static [StripKind] {
+    &get().order
 }
 
 pub fn profile_name(idx: u8) -> String {
@@ -174,6 +259,9 @@ mod tests {
         assert_eq!(def.profiles.len(), 4);
         assert_eq!(def.profiles[0].name, "Profile 1");
         assert_eq!(def.profiles[0].rgb, (0x98, 0x4D, 0xFF));
+        assert_eq!(def.low_battery_warn, Some(20));
+        assert!(def.ignore_bt.is_empty());
+        assert_eq!(def.order, vec![StripKind::Keyboard, StripKind::Mouse, StripKind::Bt]);
 
         let custom = parse_config(
             r#"
@@ -181,6 +269,9 @@ mod tests {
             ; semicolon comment
             [key_bat]
             launcher = https://launcher.keychron.com/
+            low_battery_warn = 15
+            ignore_bt = Controller, Speaker
+            order = mouse, bt
             profile_0 = Work|#112233
             profile_1 = #AABBCC
             profile_2 = FPS
@@ -189,6 +280,9 @@ mod tests {
             "#,
         );
         assert_eq!(custom.launcher.as_deref(), Some("https://launcher.keychron.com/"));
+        assert_eq!(custom.low_battery_warn, Some(15));
+        assert_eq!(custom.ignore_bt, vec!["controller", "speaker"]);
+        assert_eq!(custom.order, vec![StripKind::Mouse, StripKind::Bt, StripKind::Keyboard]);
         assert_eq!(custom.profiles.iter().find(|p| p.idx == 0).unwrap().name, "Work");
         assert_eq!(custom.profiles.iter().find(|p| p.idx == 0).unwrap().rgb, (0x11, 0x22, 0x33));
         assert_eq!(custom.profiles.iter().find(|p| p.idx == 1).unwrap().name, "Profile 2");
@@ -199,5 +293,8 @@ mod tests {
         assert_eq!(custom.profiles.iter().find(|p| p.idx == 3).unwrap().rgb, (0x0D, 0x99, 0xFF));
         assert_eq!(custom.profiles.iter().find(|p| p.idx == 4).unwrap().name, "Extra");
         assert_eq!(custom.profiles.iter().find(|p| p.idx == 4).unwrap().rgb, (0x00, 0xFF, 0x88));
+
+        let off = parse_config("low_battery_warn = off");
+        assert_eq!(off.low_battery_warn, None);
     }
 }

@@ -527,68 +527,76 @@ struct RenderItem {
 fn build_items(snap: &Snapshot) -> Vec<RenderItem> {
     let mut items = Vec::with_capacity(2 + snap.bt_others.len());
 
-    // Keyboard (K8 Max) — show only while connected.
-    if snap.keyboard.connected {
-        let kb_tip = if snap.keyboard.unpatched_hid {
-            format!("Keychron K8 Max ({}) — Battery N/A", snap.keyboard.transport.label())
-        } else if snap.keyboard.charging == ChargingState::Charging {
-            let mv = snap.keyboard.voltage_mv.map(|v| format!(" · {v} mV")).unwrap_or_default();
-            format!("Keychron K8 Max: Charging\n{}{mv}", snap.keyboard.transport.label())
-        } else if snap.keyboard.charging == ChargingState::Full {
-            let mv = snap.keyboard.voltage_mv.map(|v| format!(" · {v} mV")).unwrap_or_default();
-            format!("Keychron K8 Max: Full\n{}{mv}", snap.keyboard.transport.label())
-        } else {
-            let p = snap.keyboard.battery.map(|v| format!("{v}%")).unwrap_or_else(|| "--".into());
-            let mv = snap.keyboard.voltage_mv.map(|v| format!(" · {v} mV")).unwrap_or_default();
-            format!("Keychron K8 Max: {p}\n{}{mv}", snap.keyboard.transport.label())
-        };
-        items.push(RenderItem {
-            glyph: DeviceGlyph::Keyboard,
-            battery: snap.keyboard.battery,
-            charging: snap.keyboard.charging,
-            connected: true,
-            profile: None,
-            tooltip: kb_tip,
-            width_units: 39.0,
-        });
-    }
-
-    // Mouse (G6 HE) — show only while connected.
-    if snap.mouse.connected {
-        let m_tip = if snap.mouse.charging == ChargingState::Charging {
-            let prof = snap.mouse.profile.map(|x| format!(" · {}", x.name())).unwrap_or_default();
-            format!("Keychron G6 HE: Charging\n{}{prof}", snap.mouse.transport.label())
-        } else if snap.mouse.charging == ChargingState::Full {
-            let prof = snap.mouse.profile.map(|x| format!(" · {}", x.name())).unwrap_or_default();
-            format!("Keychron G6 HE: Full\n{}{prof}", snap.mouse.transport.label())
-        } else {
-            let p = snap.mouse.battery.map(|v| format!("{v}%")).unwrap_or_else(|| "--".into());
-            let prof = snap.mouse.profile.map(|x| format!(" · {}", x.name())).unwrap_or_default();
-            format!("Keychron G6 HE: {p}\n{}{prof}", snap.mouse.transport.label())
-        };
-        items.push(RenderItem {
-            glyph: DeviceGlyph::Mouse,
-            battery: snap.mouse.battery,
-            charging: snap.mouse.charging,
-            connected: true,
-            profile: snap.mouse.profile,
-            tooltip: m_tip,
-            width_units: 41.0,
-        });
-    }
-
-    // Other connected Bluetooth devices
-    for bt in &snap.bt_others {
-        let p = bt.battery.map(|v| format!("{v}%")).unwrap_or_else(|| "Connected".into());
-        items.push(RenderItem {
-            glyph: bt.glyph,
-            battery: bt.battery,
-            charging: ChargingState::NotCharging,
-            connected: true,
-            profile: None,
-            tooltip: format!("{}: {p}", bt.name),
-            width_units: 39.0,
-        });
+    for &kind in crate::config::strip_order() {
+        match kind {
+            crate::config::StripKind::Keyboard => {
+                // Keyboard (K8 Max) — show only while connected.
+                if snap.keyboard.connected {
+                    let kb_tip = if snap.keyboard.unpatched_hid {
+                        format!("Keychron K8 Max ({}) — Battery N/A", snap.keyboard.transport.label())
+                    } else if snap.keyboard.charging == ChargingState::Charging {
+                        let mv = snap.keyboard.voltage_mv.map(|v| format!(" · {v} mV")).unwrap_or_default();
+                        format!("Keychron K8 Max: Charging\n{}{mv}", snap.keyboard.transport.label())
+                    } else if snap.keyboard.charging == ChargingState::Full {
+                        let mv = snap.keyboard.voltage_mv.map(|v| format!(" · {v} mV")).unwrap_or_default();
+                        format!("Keychron K8 Max: Full\n{}{mv}", snap.keyboard.transport.label())
+                    } else {
+                        let p = snap.keyboard.battery.map(|v| format!("{v}%")).unwrap_or_else(|| "--".into());
+                        let mv = snap.keyboard.voltage_mv.map(|v| format!(" · {v} mV")).unwrap_or_default();
+                        format!("Keychron K8 Max: {p}\n{}{mv}", snap.keyboard.transport.label())
+                    };
+                    items.push(RenderItem {
+                        glyph: DeviceGlyph::Keyboard,
+                        battery: snap.keyboard.battery,
+                        charging: snap.keyboard.charging,
+                        connected: true,
+                        profile: None,
+                        tooltip: kb_tip,
+                        width_units: 39.0,
+                    });
+                }
+            }
+            crate::config::StripKind::Mouse => {
+                // Mouse (G6 HE) — show only while connected.
+                if snap.mouse.connected {
+                    let m_tip = if snap.mouse.charging == ChargingState::Charging {
+                        let prof = snap.mouse.profile.map(|x| format!(" · {}", x.name())).unwrap_or_default();
+                        format!("Keychron G6 HE: Charging\n{}{prof}", snap.mouse.transport.label())
+                    } else if snap.mouse.charging == ChargingState::Full {
+                        let prof = snap.mouse.profile.map(|x| format!(" · {}", x.name())).unwrap_or_default();
+                        format!("Keychron G6 HE: Full\n{}{prof}", snap.mouse.transport.label())
+                    } else {
+                        let p = snap.mouse.battery.map(|v| format!("{v}%")).unwrap_or_else(|| "--".into());
+                        let prof = snap.mouse.profile.map(|x| format!(" · {}", x.name())).unwrap_or_default();
+                        format!("Keychron G6 HE: {p}\n{}{prof}", snap.mouse.transport.label())
+                    };
+                    items.push(RenderItem {
+                        glyph: DeviceGlyph::Mouse,
+                        battery: snap.mouse.battery,
+                        charging: snap.mouse.charging,
+                        connected: true,
+                        profile: snap.mouse.profile,
+                        tooltip: m_tip,
+                        width_units: 41.0,
+                    });
+                }
+            }
+            crate::config::StripKind::Bt => {
+                // Other connected Bluetooth devices
+                for bt in &snap.bt_others {
+                    let p = bt.battery.map(|v| format!("{v}%")).unwrap_or_else(|| "Connected".into());
+                    items.push(RenderItem {
+                        glyph: bt.glyph,
+                        battery: bt.battery,
+                        charging: ChargingState::NotCharging,
+                        connected: true,
+                        profile: None,
+                        tooltip: format!("{}: {p}", bt.name),
+                        width_units: 39.0,
+                    });
+                }
+            }
+        }
     }
 
     items

@@ -9,6 +9,7 @@ mod model;
 mod render;
 mod startup;
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::mem::{size_of, zeroed};
 use std::path::Path;
@@ -36,8 +37,8 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE,
-    NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO,
+    NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
@@ -69,6 +70,7 @@ use render::{render_taskbar_strip, SlotHitbox};
 
 const WM_TRAY_CALLBACK: u32 = WM_USER + 1;
 const WM_DATA_UPDATED: u32 = WM_APP + 1;
+const WM_UPDATE_CHECK_DONE: u32 = WM_APP + 2;
 
 const TIMER_POLL_ID: usize = 1;
 const TIMER_DEBOUNCE_ID: usize = 2;
@@ -88,6 +90,10 @@ const CMD_LAUNCHER: usize = 1003;
 const CMD_AUTOSTART: usize = 1004;
 const CMD_TOGGLE_BAR: usize = 1005;
 const CMD_EXIT: usize = 1006;
+const CMD_CHECK_UPDATE: usize = 1007;
+
+const RELEASES_LATEST_URL: &str = "https://github.com/DrDoooooom/key_bat/releases/latest";
+const RELEASES_API_URL: &str = "https://api.github.com/repos/DrDoooooom/key_bat/releases/latest";
 
 const CMD_INFO_MOUSE: usize = 9001;
 const CMD_INFO_KB: usize = 9002;
@@ -136,22 +142,26 @@ struct AppState {
     last_h: i32,
     last_x: i32,
     last_y: i32,
+    low_warned: HashSet<String>,
+    latest_update: Option<String>,
 }
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static DARK_THEME: AtomicBool = AtomicBool::new(true);
+static UPDATE_CHECKING: AtomicBool = AtomicBool::new(false);
+static PENDING_UPDATE_RESULT: OnceLock<Mutex<Option<Result<Option<String>, String>>>> = OnceLock::new();
 static HISTORY_HWND: AtomicUsize = AtomicUsize::new(0);
 static HISTORY_RANGE_SECS: AtomicU64 = AtomicU64::new(86_400);
 static HISTORY_HOVER: AtomicU32 = AtomicU32::new(0);
 static HISTORY_HOVER_SAMPLE: AtomicU32 = AtomicU32::new(u32::MAX);
-static HISTORY_CACHE: OnceLock<Mutex<Option<(u64, u64, Vec<history::HistoryEntry>)>>> = OnceLock::new();
+static HISTORY_CACHE: OnceLock<Mutex<Option<(u64, u64, Vec<history::HistoryEntry>, HashMap<String, u64>)>>> = OnceLock::new();
 
-fn history_cache_get(range_secs: u64) -> (Vec<history::HistoryEntry>, u64) {
+fn history_cache_get(range_secs: u64) -> (Vec<history::HistoryEntry>, HashMap<String, u64>, u64) {
     let m = HISTORY_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = m.lock().unwrap();
-    if let Some((cached_range, cached_now, ref entries)) = *guard {
+    if let Some((cached_range, cached_now, ref entries, ref full_map)) = *guard {
         if cached_range == range_secs {
-            return (entries.clone(), cached_now);
+            return (entries.clone(), full_map.clone(), cached_now);
         }
     }
     let now = std::time::SystemTime::now()
@@ -159,8 +169,9 @@ fn history_cache_get(range_secs: u64) -> (Vec<history::HistoryEntry>, u64) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let entries = history::load_history(range_secs);
-    *guard = Some((range_secs, now, entries.clone()));
-    (entries, now)
+    let full_map = history::load_last_full_map();
+    *guard = Some((range_secs, now, entries.clone(), full_map.clone()));
+    (entries, full_map, now)
 }
 
 fn history_cache_clear() {
@@ -216,7 +227,7 @@ fn is_dark_taskbar() -> bool {
     DARK_THEME.load(Ordering::Relaxed)
 }
 
-fn copy_tip(dst: &mut [u16; 128], text: &str) {
+fn copy_tip(dst: &mut [u16], text: &str) {
     let mut i = 0;
     for u in text.encode_utf16() {
         if i + 1 >= dst.len() {
@@ -246,6 +257,151 @@ fn delete_backup_tray(hwnd: HWND) {
     nid.hWnd = hwnd;
     nid.uID = ICON_ID_BACKUP;
     unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+}
+
+fn send_balloon(hwnd: HWND, title: &str, body: &str) {
+    let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = ICON_ID_BACKUP;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    copy_tip(&mut nid.szInfoTitle, title);
+    copy_tip(&mut nid.szInfo, body);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+}
+
+fn is_fullscreen_or_presentation() -> bool {
+    let mut state = 0i32;
+    if unsafe { SHQueryUserNotificationState(&mut state) } == 0 {
+        return state == 3 /* QUNS_RUNNING_D3D_FULL_SCREEN */
+            || state == 4 /* QUNS_PRESENTATION_MODE */;
+    }
+    false
+}
+
+fn check_low_battery_alerts(hwnd: HWND) {
+    let Some(threshold) = config::low_battery_warn() else {
+        return;
+    };
+    let Some(app_lock) = APP.get() else { return };
+    let silent = is_fullscreen_or_presentation();
+    let mut to_alert: Vec<(String, String)> = Vec::new();
+    {
+        let mut app = app_lock.lock().unwrap();
+        let snap = app.snapshot.lock().unwrap().clone();
+        let mut check_dev = |key: &str, label: &str, pct: Option<u8>, powered: bool, extra: &str| {
+            let Some(p) = pct else { return };
+            if powered || p >= threshold.saturating_add(5) {
+                app.low_warned.remove(key);
+            } else if p <= threshold && !silent && app.low_warned.insert(key.to_string()) {
+                to_alert.push((
+                    format!("{label} Low Battery"),
+                    format!("{p}% remaining{extra}"),
+                ));
+            }
+        };
+        if snap.keyboard.connected && !snap.keyboard.unpatched_hid {
+            check_dev(
+                "kb",
+                "Keychron K8 Max",
+                snap.keyboard.battery,
+                snap.keyboard.charging.is_powered(),
+                &format!(" ({})", snap.keyboard.transport.label()),
+            );
+        }
+        if snap.mouse.connected {
+            check_dev(
+                "mouse",
+                "Keychron G6 HE",
+                snap.mouse.battery,
+                snap.mouse.charging.is_powered(),
+                &format!(" ({})", snap.mouse.transport.label()),
+            );
+        }
+        for bt in &snap.bt_others {
+            check_dev(&bt.key, &bt.name, bt.battery, false, " (Bluetooth)");
+        }
+    }
+    for (title, body) in to_alert {
+        send_balloon(hwnd, &title, &body);
+    }
+}
+
+fn parse_semver(s: &str) -> Option<(u32, u32, u32)> {
+    let clean = s.trim().trim_start_matches(['v', 'V']);
+    let mut parts = clean.split('.');
+    let maj = parts.next()?.parse::<u32>().ok()?;
+    let min = parts.next()?.parse::<u32>().ok()?;
+    let pat = parts
+        .next()
+        .and_then(|p| p.split('-').next())
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((maj, min, pat))
+}
+
+fn extract_tag_name(json: &str) -> Option<String> {
+    let key = "\"tag_name\"";
+    let start = json.find(key)? + key.len();
+    let after_colon = json[start..].trim_start().strip_prefix(':')?.trim_start();
+    let after_quote = after_colon.strip_prefix('"')?;
+    let end = after_quote.find('"')?;
+    Some(after_quote[..end].to_string())
+}
+
+fn start_update_check(hwnd: HWND) {
+    if UPDATE_CHECKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let hwnd_raw = hwnd as usize;
+    std::thread::spawn(move || {
+        use std::process::Command;
+        let out = Command::new(r"C:\Windows\System32\curl.exe")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "8",
+                "-H",
+                "User-Agent: key_bat",
+                RELEASES_API_URL,
+            ])
+            .output();
+        let res = match out {
+            Ok(o) if o.status.success() => {
+                let body = String::from_utf8_lossy(&o.stdout);
+                if let Some(tag) = extract_tag_name(&body) {
+                    let cur = parse_semver(env!("CARGO_PKG_VERSION"));
+                    let remote = parse_semver(&tag);
+                    if let (Some(c), Some(r)) = (cur, remote) {
+                        if r > c {
+                            Ok(Some(tag))
+                        } else {
+                            Ok(None)
+                        }
+                    } else {
+                        Err("Could not parse release version".to_string())
+                    }
+                } else {
+                    Err("Release tag missing in response".to_string())
+                }
+            }
+            Ok(_) => Err("Could not reach GitHub Releases".to_string()),
+            Err(_) => Err("curl.exe unavailable".to_string()),
+        };
+        let slot = PENDING_UPDATE_RESULT.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap() = Some(res);
+        UPDATE_CHECKING.store(false, Ordering::SeqCst);
+        unsafe { PostMessageW(hwnd_raw as HWND, WM_UPDATE_CHECK_DONE, 0, 0) };
+    });
+}
+
+fn open_releases_page() {
+    let op = to_wide_null("open");
+    let url = to_wide_null(RELEASES_LATEST_URL);
+    unsafe {
+        ShellExecuteW(null_mut(), op.as_ptr(), url.as_ptr(), null(), null(), 1);
+    }
 }
 
 fn summary_tooltip(snap: &Snapshot) -> String {
@@ -747,9 +903,10 @@ fn hover_to_code(h: Option<HistoryAction>) -> u32 {
         None => 0,
         Some(HistoryAction::Range24h) => 1,
         Some(HistoryAction::Range7d) => 2,
-        Some(HistoryAction::OpenCsv) => 3,
-        Some(HistoryAction::ClearHistory) => 4,
-        Some(HistoryAction::UndoClear) => 5,
+        Some(HistoryAction::Range30d) => 3,
+        Some(HistoryAction::OpenCsv) => 4,
+        Some(HistoryAction::ClearHistory) => 5,
+        Some(HistoryAction::UndoClear) => 6,
     }
 }
 
@@ -757,9 +914,10 @@ fn code_to_hover(code: u32) -> Option<HistoryAction> {
     match code {
         1 => Some(HistoryAction::Range24h),
         2 => Some(HistoryAction::Range7d),
-        3 => Some(HistoryAction::OpenCsv),
-        4 => Some(HistoryAction::ClearHistory),
-        5 => Some(HistoryAction::UndoClear),
+        3 => Some(HistoryAction::Range30d),
+        4 => Some(HistoryAction::OpenCsv),
+        5 => Some(HistoryAction::ClearHistory),
+        6 => Some(HistoryAction::UndoClear),
         _ => None,
     }
 }
@@ -810,7 +968,7 @@ unsafe extern "system" fn history_wnd_proc(
             let sample_hit = if hit.is_some() {
                 None
             } else {
-                let (entries, now) = history_cache_get(range);
+                let (entries, _full_map, now) = history_cache_get(range);
                 history::hit_history_sample(w, h, range, &entries, now, mx, my)
             };
             let sample_code = encode_sample(sample_hit);
@@ -832,6 +990,11 @@ unsafe extern "system" fn history_wnd_proc(
                     }
                     HistoryAction::Range7d => {
                         HISTORY_RANGE_SECS.store(7 * 86_400, Ordering::Relaxed);
+                        history_cache_clear();
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    HistoryAction::Range30d => {
+                        HISTORY_RANGE_SECS.store(30 * 86_400, Ordering::Relaxed);
                         history_cache_clear();
                         InvalidateRect(hwnd, null(), 0);
                     }
@@ -860,7 +1023,7 @@ unsafe extern "system" fn history_wnd_proc(
             let hover = code_to_hover(HISTORY_HOVER.load(Ordering::Relaxed));
             let hover_sample = decode_sample(HISTORY_HOVER_SAMPLE.load(Ordering::Relaxed));
             let range = HISTORY_RANGE_SECS.load(Ordering::Relaxed);
-            let (entries, now) = history_cache_get(range);
+            let (entries, full_map, now) = history_cache_get(range);
             let pm = render_history_window(
                 w,
                 h,
@@ -869,6 +1032,7 @@ unsafe extern "system" fn history_wnd_proc(
                 hover,
                 hover_sample,
                 entries,
+                &full_map,
                 now,
             );
 
@@ -976,10 +1140,10 @@ fn show_history_window() {
 
 fn show_context_menu(hwnd: HWND) {
     let Some(app_lock) = APP.get() else { return };
-    let (snap, bar_enabled) = {
+    let (snap, bar_enabled, latest_update) = {
         let app = app_lock.lock().unwrap();
         let snap = app.snapshot.lock().unwrap().clone();
-        (snap, app.bar_enabled)
+        (snap, app.bar_enabled, app.latest_update.clone())
     };
 
     let hmenu = unsafe { CreatePopupMenu() };
@@ -1013,6 +1177,13 @@ fn show_context_menu(hwnd: HWND) {
 
     let launcher_w = to_wide_null("Open Keychron Launcher");
     unsafe { AppendMenuW(hmenu, MF_STRING, CMD_LAUNCHER, launcher_w.as_ptr()) };
+
+    let upd_label = match latest_update {
+        Some(ref tag) => format!("Update Available: {tag}"),
+        None => "Check for Updates".to_string(),
+    };
+    let upd_w = to_wide_null(&upd_label);
+    unsafe { AppendMenuW(hmenu, MF_STRING, CMD_CHECK_UPDATE, upd_w.as_ptr()) };
 
     let bar_flag = if bar_enabled {
         MF_STRING | MF_CHECKED
@@ -1138,12 +1309,42 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_DATA_UPDATED => {
             sync_backup_icon(hwnd, false);
+            check_low_battery_alerts(hwnd);
             refresh_widget(true);
             refresh_open_menu_text();
             let hh = HISTORY_HWND.load(Ordering::SeqCst) as HWND;
             if !hh.is_null() {
                 history_cache_clear();
                 InvalidateRect(hh, null(), 0);
+            }
+            0
+        }
+        WM_UPDATE_CHECK_DONE => {
+            let outcome = PENDING_UPDATE_RESULT
+                .get()
+                .and_then(|m| m.lock().unwrap().take());
+            match outcome {
+                Some(Ok(Some(tag))) => {
+                    if let Some(app_lock) = APP.get() {
+                        app_lock.lock().unwrap().latest_update = Some(tag.clone());
+                    }
+                    send_balloon(
+                        hwnd,
+                        &format!("KeyBat Update Available: {tag}"),
+                        "Open the tray menu and click Update Available to download.",
+                    );
+                }
+                Some(Ok(None)) => {
+                    send_balloon(
+                        hwnd,
+                        "KeyBat is Up to Date",
+                        &format!("Running latest release v{}.", env!("CARGO_PKG_VERSION")),
+                    );
+                }
+                Some(Err(err)) => {
+                    send_balloon(hwnd, "Update Check Failed", &err);
+                }
+                None => {}
             }
             0
         }
@@ -1195,6 +1396,16 @@ unsafe extern "system" fn wnd_proc(
                 }
                 CMD_HISTORY => show_history_window(),
                 CMD_LAUNCHER => open_launcher(),
+                CMD_CHECK_UPDATE => {
+                    let has_update = APP
+                        .get()
+                        .and_then(|l| l.lock().unwrap().latest_update.clone());
+                    if has_update.is_some() {
+                        open_releases_page();
+                    } else {
+                        start_update_check(hwnd);
+                    }
+                }
                 CMD_TOGGLE_BAR => {
                     if let Some(app_lock) = APP.get() {
                         let mut app = app_lock.lock().unwrap();
@@ -1376,26 +1587,42 @@ fn main() {
         }
         return;
     }
-    if args.first().map(String::as_str) == Some("--preview-history") {
+    if args.first().map(String::as_str) == Some("--preview-history")
+        || args.first().map(String::as_str) == Some("--preview-history-light")
+    {
+        let dark = args.first().map(String::as_str) == Some("--preview-history");
         if let Some(p) = args.get(1) {
-            let now = 1_800_000_000u64;
+            let now = 1_798_554_000u64;
             let entries = vec![
-                history::HistoryEntry { ts: now - 76_000, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 100, charging: 0, mv: Some(4150), profile: "".into() },
-                history::HistoryEntry { ts: now - 54_000, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 91, charging: 0, mv: Some(4030), profile: "".into() },
-                history::HistoryEntry { ts: now - 53_000, device: "K8 Max".into(), transport: "Bluetooth".into(), pct: 91, charging: 0, mv: None, profile: "".into() },
-                history::HistoryEntry { ts: now - 26_000, device: "K8 Max".into(), transport: "Bluetooth".into(), pct: 87, charging: 0, mv: None, profile: "".into() },
-                history::HistoryEntry { ts: now - 14_000, device: "K8 Max".into(), transport: "USB".into(), pct: 87, charging: 1, mv: Some(4130), profile: "".into() },
-                history::HistoryEntry { ts: now, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 94, charging: 0, mv: Some(4057), profile: "".into() },
-                history::HistoryEntry { ts: now - 76_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 100, charging: 0, mv: None, profile: config::profile_name(0) },
-                history::HistoryEntry { ts: now - 60_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 94, charging: 0, mv: None, profile: config::profile_name(2) },
-                history::HistoryEntry { ts: now - 42_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 82, charging: 0, mv: None, profile: config::profile_name(1) },
-                history::HistoryEntry { ts: now - 24_000, device: "G6 HE".into(), transport: "Bluetooth".into(), pct: 76, charging: 0, mv: None, profile: config::profile_name(3) },
-                history::HistoryEntry { ts: now - 10_000, device: "G6 HE".into(), transport: "Bluetooth".into(), pct: 72, charging: 0, mv: None, profile: config::profile_name(0) },
-                history::HistoryEntry { ts: now, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 70, charging: 0, mv: None, profile: config::profile_name(0) },
-                history::HistoryEntry { ts: now - 40_000, device: "Sony WH-CH520".into(), transport: "Bluetooth".into(), pct: 85, charging: 0, mv: None, profile: "".into() },
+                // Earlier session before a ~14h shutdown gap
+                history::HistoryEntry { ts: now - 76_000, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 100, charging: 2, mv: Some(4150), profile: "".into() },
+                history::HistoryEntry { ts: now - 72_400, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 97, charging: 0, mv: Some(4080), profile: "".into() },
+                history::HistoryEntry { ts: now - 68_800, device: "K8 Max".into(), transport: "Bluetooth".into(), pct: 96, charging: 0, mv: None, profile: "".into() },
+                history::HistoryEntry { ts: now - 65_200, device: "K8 Max".into(), transport: "Bluetooth".into(), pct: 95, charging: 0, mv: None, profile: "".into() },
+                // Active session after shutdown gap
+                history::HistoryEntry { ts: now - 10_800, device: "K8 Max".into(), transport: "USB".into(), pct: 95, charging: 1, mv: Some(4130), profile: "".into() },
+                history::HistoryEntry { ts: now - 7_200, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 99, charging: 0, mv: Some(4100), profile: "".into() },
+                history::HistoryEntry { ts: now - 3_600, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 97, charging: 0, mv: Some(4075), profile: "".into() },
+                history::HistoryEntry { ts: now, device: "K8 Max".into(), transport: "2.4 GHz".into(), pct: 95, charging: 0, mv: Some(4057), profile: "".into() },
+                // G6 HE with multi-profile segments + gap
+                history::HistoryEntry { ts: now - 76_000, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 100, charging: 2, mv: None, profile: config::profile_name(0) },
+                history::HistoryEntry { ts: now - 72_400, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 96, charging: 0, mv: None, profile: config::profile_name(2) },
+                history::HistoryEntry { ts: now - 68_800, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 90, charging: 0, mv: None, profile: config::profile_name(1) },
+                history::HistoryEntry { ts: now - 65_200, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 86, charging: 0, mv: None, profile: config::profile_name(3) },
+                history::HistoryEntry { ts: now - 10_800, device: "G6 HE".into(), transport: "Bluetooth".into(), pct: 86, charging: 0, mv: None, profile: config::profile_name(0) },
+                history::HistoryEntry { ts: now - 7_200, device: "G6 HE".into(), transport: "Bluetooth".into(), pct: 84, charging: 0, mv: None, profile: config::profile_name(0) },
+                history::HistoryEntry { ts: now - 3_600, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 82, charging: 0, mv: None, profile: config::profile_name(1) },
+                history::HistoryEntry { ts: now, device: "G6 HE".into(), transport: "2.4 GHz".into(), pct: 79, charging: 0, mv: None, profile: config::profile_name(0) },
+                // BT headphones active session
+                history::HistoryEntry { ts: now - 10_800, device: "Sony WH-CH520".into(), transport: "Bluetooth".into(), pct: 85, charging: 0, mv: None, profile: "".into() },
+                history::HistoryEntry { ts: now - 7_200, device: "Sony WH-CH520".into(), transport: "Bluetooth".into(), pct: 83, charging: 0, mv: None, profile: "".into() },
+                history::HistoryEntry { ts: now - 3_600, device: "Sony WH-CH520".into(), transport: "Bluetooth".into(), pct: 82, charging: 0, mv: None, profile: "".into() },
                 history::HistoryEntry { ts: now, device: "Sony WH-CH520".into(), transport: "Bluetooth".into(), pct: 80, charging: 0, mv: None, profile: "".into() },
             ];
-            let pm = history::render_history_with_hover(720, 480, 86_400, true, Some(HistoryAction::OpenCsv), Some((1, 2)), entries, now);
+            let mut full_map = HashMap::new();
+            full_map.insert("K8 Max".to_string(), now - 76_000);
+            full_map.insert("G6 HE".to_string(), now - 76_000);
+            let pm = history::render_history_with_hover(740, 480, 86_400, dark, Some(HistoryAction::OpenCsv), Some((1, 6)), entries, &full_map, now);
             let _ = pm.save_png(p);
         }
         return;
@@ -1566,6 +1793,8 @@ fn main() {
         last_h: 0,
         last_x: 0,
         last_y: 0,
+        low_warned: HashSet::new(),
+        latest_update: None,
     }));
 
     sync_backup_icon(msg_hwnd, true);
@@ -1589,5 +1818,23 @@ fn main() {
     }
     if !mutex.is_null() {
         unsafe { CloseHandle(mutex) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_semver_and_github_release_tag() {
+        assert_eq!(parse_semver("0.2.0"), Some((0, 2, 0)));
+        assert_eq!(parse_semver("v1.10.3"), Some((1, 10, 3)));
+        assert_eq!(parse_semver("v0.2.1-beta.1"), Some((0, 2, 1)));
+        assert!(parse_semver("v0.2.1") > parse_semver("v0.2.0"));
+        assert_eq!(parse_semver("invalid"), None);
+
+        let sample = r#"{"url":"https://api.github.com/...","tag_name": "v0.2.1","draft":false}"#;
+        assert_eq!(extract_tag_name(sample).as_deref(), Some("v0.2.1"));
+        assert_eq!(extract_tag_name(r#"{"name":"no tag"}"#), None);
     }
 }
